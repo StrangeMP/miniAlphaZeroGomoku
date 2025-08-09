@@ -1,12 +1,16 @@
 #pragma once
+#include "agent.hpp"
 #include "compute.hpp"
+#include "forbid.hpp"
 #include "utils.hpp"
 #include <cstddef>
 #include <cuda_runtime.h>
+#include <print>
 #include <utility>
+#include <vector>
 
 namespace MCTS {
-  struct Node;
+struct Node;
 }
 
 struct Network {
@@ -38,11 +42,99 @@ Value Logits:
   using ResultType = std::pair<PolicyOut_T, ValueOut_T>;
   using ResultPtr = std::unique_ptr<ResultType>;
 
-  static void feed(void *d_binary_input, void *d_global_input, void *d_policy_output,
-                   void *d_value_output, int batch_size, cudaStream_t stream);
+  static void feed(void *d_binary_input, void *d_global_input, void *d_policy_output, void *d_value_output,
+                   int batch_size, cudaStream_t stream);
   static ResultPtr evaluate(const Utils::Board &board, Utils::STONE_COLOR player);
 
-// private:
+  // private:
   static InputUnit_T prepareInput(const Matrix<Utils::STONE_COLOR, BOARD_SIZE, BOARD_SIZE> &board,
-                                                   Utils::STONE_COLOR player);
+                                  Utils::STONE_COLOR player);
+};
+
+class NetworkAgent : public Agent<NetworkAgent> {
+private:
+  Utils::Board current_board;
+  Utils::STONE_COLOR current_player;
+  std::vector<int> move_history;
+
+public:
+  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color)
+      : current_board(initial_board), current_player(player_color) {}
+
+  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, int thread_count)
+      : current_board(initial_board), current_player(player_color) {
+    std::println("Warning: Thread count is unused in NetworkAgent");
+  }
+
+  const Utils::Board &last_move_board() const { return current_board; }
+
+  void apply_move(int move_idx) {
+    if (move_idx == Network::PASS_IDX) {
+      // Pass move - just switch players
+      current_player = (current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
+    } else {
+      // Regular move
+      auto [r, c] = Utils::index_to_coordinate(move_idx);
+      current_board[r][c] = current_player;
+      current_player = (current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
+    }
+    move_history.push_back(move_idx);
+  }
+
+  void undo_last_move() {
+    if (move_history.empty())
+      return;
+
+    int last_move = move_history.back();
+    move_history.pop_back();
+
+    if (last_move != Network::PASS_IDX) {
+      auto [r, c] = Utils::index_to_coordinate(last_move);
+      current_board[r][c] = Utils::EMPTY;
+    }
+
+    current_player = (current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
+  }
+
+  int next_move_idx() {
+    // Get network evaluation
+    auto result = Network::evaluate(current_board, current_player);
+    auto &[policy, value] = *result;
+
+    // Find best legal move
+    float best_value = -std::numeric_limits<float>::infinity();
+    int best_move = Network::PASS_IDX; // Default to pass
+    ForbidChecker f(current_board);
+    // Check regular moves
+    for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
+      auto [r, c] = Utils::index_to_coordinate(i);
+      if (current_board[r][c] == Utils::EMPTY) {
+        // Check if move is legal for black (forbidden points)
+        if (current_player == Utils::BLACK) {
+          if (f.isForbidden(r, c)) {
+            continue;
+          }
+        }
+
+        if (policy[i] > best_value) {
+          best_value = policy[i];
+          best_move = i;
+        }
+      }
+    }
+
+    // Check pass move
+    if (policy[Network::PASS_IDX] > best_value) {
+      best_move = Network::PASS_IDX;
+    }
+
+    return best_move;
+  }
+
+  float get_win_rate() {
+    auto result = Network::evaluate(current_board, current_player);
+    return result->second;
+  }
+
+  Utils::STONE_COLOR get_current_player() const { return current_player; }
 };

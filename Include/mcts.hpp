@@ -1,7 +1,8 @@
 #pragma once
 
-#include "board.h"
+#include "agent.hpp"
 #include "config.hpp"
+#include "forbid.hpp"
 #include "network.hpp"
 #include <array>
 #include <atomic>
@@ -91,8 +92,7 @@ struct Node {
     if (current_color == Utils::BLACK) {
       ForbidChecker fpf(board_state);
       for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
-        auto [r, c] = Utils::index_to_coordinate(i);
-        if (fpf.isForbidden(MakePos(r, c))) {
+        if (fpf.isForbidden(i)) {
           legal_moves[i] = false;
         }
       }
@@ -327,7 +327,7 @@ private:
 // - Pass moves are always considered legal and included in action selection
 
 //
-class MCTSAgent {
+class MCTSAgent : public Agent<MCTSAgent> {
 
 private:
   std::unique_ptr<Node> last_root;
@@ -342,6 +342,16 @@ private:
 public:
   Node &root_node() { return *(*root_ptr); }
   const Node &root_node() const { return *(*root_ptr); }
+
+  // Agent interface methods
+  const Utils::Board &last_move_board() const { return root_node().board_state; }
+  Utils::STONE_COLOR get_current_player() const { return root_node().current_color; }
+  float get_win_rate() const {
+    if (root_node().is_end_node) {
+      return root_node().value();
+    }
+    return root_node().value_sum.load() / root_node().visit_count.load();
+  }
 
 private:
   void worker_loop() {
@@ -504,7 +514,6 @@ public:
 
   Utils::STONE_COLOR last_move_color() const { return root_node().current_color; }
   Utils::STONE_COLOR next_move_color() const { return root_node().opponent_color; }
-  const Utils::Board &last_move_board() const { return root_node().board_state; }
 
   int get_simulations_completed() const { return simulations_completed.load(); }
   void set_num_threads(int new_num_threads) { num_threads = new_num_threads; }
