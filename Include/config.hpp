@@ -5,8 +5,6 @@ namespace Config {
 inline constexpr int BOARD_SIZE = 15;
 inline constexpr int BOARD_SQUARES = BOARD_SIZE * BOARD_SIZE;
 
-inline constexpr float C_PUCT = 1.5f;
-
 inline constexpr int MAX_BATCH_SIZE = 32;
 
 inline const char *ENGINE_PATH = "engine/engine_fp32.trt";

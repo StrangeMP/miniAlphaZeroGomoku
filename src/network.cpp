@@ -1,7 +1,7 @@
 #include "network.hpp"
-#include "board.h"
 #include "config.hpp"
 #include "dispatcher.hpp"
+#include "forbid.hpp"
 #include <NvInfer.h>
 #include <cstddef>
 #include <fstream>
@@ -158,7 +158,7 @@ Network::InputUnit_T Network::prepareInput(const Matrix<Utils::STONE_COLOR, BOAR
         binary[2][r][c] = 1.0f; // 对方的棋子
       }
 
-      if (f.isForbidden(MakePos(r, c))) {
+      if (f.isForbidden(r, c)) {
         if (player == Utils::BLACK) {
           binary[3][r][c] = 1.0f; // 己方黑棋禁手
         } else {

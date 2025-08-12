@@ -9,6 +9,8 @@ template <typename Derived> struct Agent {
 
   void undo_last_move() { static_cast<Derived *>(this)->undo_last_move(); }
 
+  void generate_next_move() { static_cast<Derived *>(this)->generate_next_move(); }
+
   int next_move_idx() const { return static_cast<Derived *>(this)->next_move_idx(); }
 
   float get_win_rate() const { return static_cast<Derived *>(this)->get_win_rate(); }

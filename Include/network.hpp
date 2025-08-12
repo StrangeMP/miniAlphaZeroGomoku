@@ -1,17 +1,14 @@
 #pragma once
+#include "GameSettings.hpp"
 #include "agent.hpp"
 #include "compute.hpp"
 #include "forbid.hpp"
 #include "utils.hpp"
 #include <cstddef>
 #include <cuda_runtime.h>
-#include <print>
+#include <limits>
 #include <utility>
 #include <vector>
-
-namespace MCTS {
-struct Node;
-}
 
 struct Network {
   using WEIGHT_T = float;
@@ -56,15 +53,11 @@ private:
   Utils::Board current_board;
   Utils::STONE_COLOR current_player;
   std::vector<int> move_history;
+  int cached_next_move = -1;  // Store the generated move
 
 public:
-  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color)
+  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, const GameSettings &settings)
       : current_board(initial_board), current_player(player_color) {}
-
-  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, int thread_count)
-      : current_board(initial_board), current_player(player_color) {
-    std::println("Warning: Thread count is unused in NetworkAgent");
-  }
 
   const Utils::Board &last_move_board() const { return current_board; }
 
@@ -79,6 +72,7 @@ public:
       current_player = (current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
     }
     move_history.push_back(move_idx);
+    cached_next_move = -1;  // Invalidate cached move
   }
 
   void undo_last_move() {
@@ -94,9 +88,10 @@ public:
     }
 
     current_player = (current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
+    cached_next_move = -1;  // Invalidate cached move
   }
 
-  int next_move_idx() {
+  void generate_next_move() {
     // Get network evaluation
     auto result = Network::evaluate(current_board, current_player);
     auto &[policy, value] = *result;
@@ -128,7 +123,11 @@ public:
       best_move = Network::PASS_IDX;
     }
 
-    return best_move;
+    cached_next_move = best_move;
+  }
+
+  int next_move_idx() const {
+    return cached_next_move;
   }
 
   float get_win_rate() {

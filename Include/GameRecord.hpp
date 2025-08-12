@@ -52,7 +52,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
-
+#include <string_view>
 
 namespace GomokuRecord {
 
@@ -114,6 +114,8 @@ public:
       result = "未定";
     }
   }
+
+  std::string_view getResult() const { return result; }
 
   // 设置比赛信息
   void setEventInfo(const std::string &event_name_, const std::string &place = "") {
