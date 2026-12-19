@@ -1,393 +1,465 @@
 #include "GameManager.hpp"
-#include "config.hpp"
 #include "forbid.hpp"
+#include "mcts.hpp"
+#include "network.hpp"
 #include <algorithm>
-#include <chrono>
+#include <cstdlib>
+#include <format>
+#include <iostream>
 #include <limits>
-#include <thread>
+#include <print>
+#include <stdexcept>
 
-GameManager::GameManager() : current_state(GameState::MAIN_MENU) { settings.loadFromFile(); }
+GameManager::GameManager() { settings.loadFromFile(); }
 
 void GameManager::run() {
-  while (current_state != GameState::EXIT) {
-    switch (current_state) {
-      case GameState::MAIN_MENU:
-        handle_main_menu();
-        break;
-      case GameState::SETTINGS:
-        handle_settings();
-        break;
-      case GameState::GAME_SETUP:
-        handle_game_setup();
-        break;
-      case GameState::GAME_PLAYING:
-        handle_game_play();
-        break;
-      case GameState::EXIT:
-        break;
+  while (true) {
+    std::println("\n=== Gomoku Agent Arena ===");
+    std::println("1. Start a game");
+    std::println("2. Settings");
+    std::println("3. Exit");
+    switch (ui.get_player_choice(1, 3, "Choose")) {
+    case 1:
+      play_game();
+      break;
+    case 2:
+      ui.show_settings_menu(settings);
+      break;
+    case 3:
+      return;
     }
   }
 }
 
-void GameManager::handle_main_menu() {
-  ui.clear_screen();
-  auto choice = ui.show_main_menu();
-  switch (choice) {
-    case ConsoleUI::MainMenuChoice::START_GAME:
-      current_state = GameState::GAME_SETUP;
-      break;
-    case ConsoleUI::MainMenuChoice::SETTINGS:
-      current_state = GameState::SETTINGS;
-      break;
-    case ConsoleUI::MainMenuChoice::EXIT:
-      current_state = GameState::EXIT;
-      break;
+GameManager::AgentKind GameManager::select_agent(const std::string &competitor_name) {
+  std::println("\nSelect the agent for {}:", competitor_name);
+  std::println("1. MCTSAgent");
+  std::println("2. NetworkAgent");
+  std::println("3. Human (terminal)");
+  return static_cast<AgentKind>(ui.get_player_choice(1, 3, "Choose"));
+}
+
+std::string GameManager::agent_kind_name(AgentKind kind) const {
+  switch (kind) {
+  case AgentKind::MCTS:
+    return "MCTS";
+  case AgentKind::NETWORK:
+    return "Network";
+  case AgentKind::HUMAN:
+    return "Human";
   }
+  throw std::logic_error("Unknown agent kind");
 }
 
-void GameManager::handle_settings() {
-  ui.show_settings_menu(settings);
-  current_state = GameState::MAIN_MENU;
+std::string GameManager::competitor_label(const Competitor &competitor) const {
+  const char *color_name = competitor.color == Utils::BLACK ? "Black" : "White";
+  return std::format("{} ({} - {})", competitor.name, color_name, agent_kind_name(competitor.kind));
 }
 
-void GameManager::handle_game_setup() {
-  ui.clear_screen();
-  auto turn_choice = ui.show_game_setup_menu();
-  bool player_goes_first = (turn_choice == ConsoleUI::GameSetupChoice::PLAYER_FIRST);
-
-  Utils::Board board{}; // Zero-initialized
-
-  if (!player_goes_first) { // AI is Black
-    auto opening_choice = ui.show_fixed_opening_menu();
-    apply_fixed_opening(board, opening_choice);
-    ui.print_message("Fixed opening applied!");
-  } else { // Player is Black
-    ui.print_message("You go first, please input 2 coordinates for the opening.");
-    apply_fixed_opening(board, ConsoleUI::OpeningChoice::CUSTOM);
+GameManager::Competitor GameManager::create_competitor(const std::string &name, Utils::STONE_COLOR color,
+                                                        AgentKind kind, const Utils::Board &initial_board) {
+  std::unique_ptr<Agent> agent;
+  switch (kind) {
+  case AgentKind::MCTS:
+    agent = std::make_unique<MCTS::MCTSAgent>(initial_board, Utils::BLACK, settings);
+    break;
+  case AgentKind::NETWORK:
+    agent = std::make_unique<NetworkAgent>(initial_board, Utils::BLACK, settings);
+    break;
+  case AgentKind::HUMAN:
+    agent = std::make_unique<HumanAgent>(initial_board, Utils::BLACK);
+    break;
   }
+  return {name, color, kind, std::move(agent)};
+}
 
-  ui.print_message("\n=== Current Opening Board ===");
-  ui.print_board_with_messages(board);
-
-  bool should_swap = false;
-  if (player_goes_first) { // AI is White, decides to swap
-    should_swap = ai_should_swap(board);
-    ui.print_message("AI decides to " + std::string(should_swap ? "swap" : "not swap") + " colors.");
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-  } else { // Player is White, decides to swap
-    should_swap = ui.ask_for_swap();
-    ui.print_message("You decided to " + std::string(should_swap ? "swap" : "not swap") + " colors.");
+GameManager::Competitor &GameManager::competitor_for_color(Competitor &first, Competitor &second,
+                                                            Utils::STONE_COLOR color) const {
+  if (first.color == color) {
+    return first;
   }
-
-  game.player_is_black = player_goes_first;
-  if (should_swap) {
-    game.player_is_black = !game.player_is_black;
-    ui.print_message("Colors swapped! You will play as " + std::string(game.player_is_black ? "Black." : "White."));
+  if (second.color == color) {
+    return second;
   }
-
-  game.agent = std::make_unique<AgentType>(board, Utils::WHITE, settings);
-  game.record = GomokuRecord::GomokuGameRecord(settings.getString("Player name"), settings.getString("AI name"));
-  thinking_timer.startGame();
-  current_state = GameState::GAME_PLAYING;
+  throw std::logic_error("No competitor is assigned to the requested color");
 }
 
-void GameManager::handle_game_play() {
-  initialize_game();
-  game_loop();
-  end_game("");
+bool GameManager::is_legal_move(const Utils::Board &board, int move_idx, Utils::STONE_COLOR color) const {
+  if (move_idx < 0 || move_idx >= Config::BOARD_SQUARES) {
+    return false;
+  }
+  const auto [row, col] = Utils::index_to_coordinate(move_idx);
+  if (board[row][col] != Utils::EMPTY) {
+    return false;
+  }
+  if (color == Utils::BLACK) {
+    ForbidChecker forbidden(board);
+    return !forbidden.isForbidden(move_idx);
+  }
+  return true;
 }
 
-void GameManager::initialize_game() {
-  game.game_ended = false;
-  game.consecutive_passes = 0;
-}
-
-void GameManager::game_loop() {
-  Utils::STONE_COLOR current_player = Utils::WHITE;
-  int move_count = 4;
-
-  ui.show_game_start_instructions();
-  ui.print_board_with_messages(game.agent->last_move_board());
-
-  while (!game.game_ended && move_count < Config::BOARD_SQUARES) {
-    bool is_player_turn = (current_player == Utils::BLACK && game.player_is_black) ||
-                          (current_player == Utils::WHITE && !game.player_is_black);
-
-    if (is_player_turn) {
-      handle_player_turn(current_player, move_count);
-    } else {
-      handle_ai_turn(current_player, move_count);
+int GameManager::choose_opening_move(Competitor &opener, const Utils::Board &board, Utils::STONE_COLOR color,
+                                     int radius) {
+  const int center = Config::BOARD_SIZE / 2;
+  if (opener.kind == AgentKind::HUMAN) {
+    while (true) {
+      opener.agent->generate_next_move();
+      const int move_idx = opener.agent->next_move_idx();
+      if (move_idx < 0) {
+        return -1;
+      }
+      if (!is_legal_move(board, move_idx, color)) {
+        std::println("That opening move is occupied, forbidden, or outside the board. Try again.");
+        continue;
+      }
+      const auto [row, col] = Utils::index_to_coordinate(move_idx);
+      if (std::abs(row - center) > radius || std::abs(col - center) > radius) {
+        std::println("That move is outside the required central {}x{} opening area. Try again.",
+                     radius * 2 + 1, radius * 2 + 1);
+        continue;
+      }
+      return move_idx;
     }
+  }
 
-    if (game.game_ended)
-      break;
-
-    ui.add_message("AI Win Rate: " + std::to_string(game.agent->get_win_rate()));
-    ui.print_board_with_messages(game.agent->last_move_board());
-
-    if (check_win(game.agent->last_move_board(), current_player)) {
-      ui.show_winner(current_player);
-      game.record.setResult(game.player_is_black == (current_player == Utils::BLACK) ? 1 : 2);
-      game.game_ended = true;
-      break;
+  auto evaluation = Network::evaluate(board, color);
+  int best_move = -1;
+  float best_policy = -std::numeric_limits<float>::infinity();
+  std::optional<ForbidChecker> forbidden;
+  if (color == Utils::BLACK) {
+    forbidden.emplace(board);
+  }
+  for (int move_idx = 0; move_idx < Config::BOARD_SQUARES; ++move_idx) {
+    const auto [row, col] = Utils::index_to_coordinate(move_idx);
+    if (std::abs(row - center) > radius || std::abs(col - center) > radius ||
+        board[row][col] != Utils::EMPTY || (forbidden && forbidden->isForbidden(move_idx))) {
+      continue;
     }
-
-    current_player = (current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
-    move_count++;
+    if (evaluation->first[move_idx] > best_policy) {
+      best_policy = evaluation->first[move_idx];
+      best_move = move_idx;
+    }
   }
-
-  if (!game.game_ended) {
-    ui.show_draw();
-    game.record.setResult(0);
+  if (best_move < 0) {
+    throw std::runtime_error("No legal move is available in the required opening area");
   }
+  return best_move;
 }
 
-void GameManager::handle_player_turn(Utils::STONE_COLOR &current_player, int &move_count) {
-  if (move_count == 5) {
-    handle_fifth_move_player(current_player, move_count);
-    return;
+std::vector<int> GameManager::get_fifth_move_candidates(Competitor &black, const Utils::Board &board) {
+  static constexpr size_t CANDIDATE_COUNT = 2;
+  std::vector<int> candidates;
+  candidates.reserve(CANDIDATE_COUNT);
+
+  const auto is_symmetric_to_offer = [&candidates](int move_idx) {
+    const auto [row, col] = Utils::index_to_coordinate(move_idx);
+    return std::any_of(candidates.begin(), candidates.end(), [row, col](int candidate) {
+      const auto [other_row, other_col] = Utils::index_to_coordinate(candidate);
+      return row + other_row == Config::BOARD_SIZE - 1 && col + other_col == Config::BOARD_SIZE - 1;
+    });
+  };
+
+  if (black.kind == AgentKind::HUMAN) {
+    while (candidates.size() < CANDIDATE_COUNT) {
+      black.agent->generate_next_move();
+      const int move_idx = black.agent->next_move_idx();
+      if (move_idx < 0) {
+        return {};
+      }
+      if (!is_legal_move(board, move_idx, Utils::BLACK)) {
+        std::println("That is not a legal Black fifth-move option. Try again.");
+        continue;
+      }
+      if (is_symmetric_to_offer(move_idx)) {
+        std::println("The offered fifth moves cannot be centrally symmetric. Choose another.");
+        continue;
+      }
+      candidates.push_back(move_idx);
+    }
+    return candidates;
   }
 
-  std::string input = ui.get_user_command(current_player);
+  auto evaluation = Network::evaluate(board, Utils::BLACK);
+  std::vector<std::pair<int, float>> policy_moves;
+  policy_moves.reserve(Config::BOARD_SQUARES);
+  ForbidChecker forbidden(board);
+  for (int move_idx = 0; move_idx < Config::BOARD_SQUARES; ++move_idx) {
+    const auto [row, col] = Utils::index_to_coordinate(move_idx);
+    if (board[row][col] == Utils::EMPTY && !forbidden.isForbidden(move_idx)) {
+      policy_moves.emplace_back(move_idx, evaluation->first[move_idx]);
+    }
+  }
+  std::sort(policy_moves.begin(), policy_moves.end(),
+            [](const auto &left, const auto &right) { return left.second > right.second; });
+  for (const auto &[move_idx, _] : policy_moves) {
+    if (!is_symmetric_to_offer(move_idx)) {
+      candidates.push_back(move_idx);
+      if (candidates.size() == CANDIDATE_COUNT) {
+        break;
+      }
+    }
+  }
+  if (candidates.size() != CANDIDATE_COUNT) {
+    throw std::runtime_error("Could not generate two non-symmetrical legal fifth-move options");
+  }
+  return candidates;
+}
 
-  if (input == "quit") {
-    game.game_ended = true;
-    return;
+int GameManager::choose_fifth_move(Competitor &white, const Utils::Board &board,
+                                   const std::vector<int> &candidates) {
+  if (white.kind == AgentKind::HUMAN) {
+    std::println("Choose one of Black's fifth-move options:");
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const auto [row, col] = Utils::index_to_coordinate(candidates[i]);
+      std::println("{}. {}{}", i + 1, static_cast<char>('A' + col), row + 1);
+    }
+    const int choice = ui.get_player_choice(1, static_cast<int>(candidates.size()), "Choose");
+    return candidates[choice - 1];
   }
 
-  if (input == "undo") {
-    game.agent->undo_last_move();
-    game.agent->undo_last_move();
-    if (game.record.getCurrentStep() > 0)
-      game.record.undoLastMove();
-    if (game.record.getCurrentStep() > 0)
-      game.record.undoLastMove();
-    move_count = (std::max)(4, move_count - 2);
-    game.consecutive_passes = 0;
-    return;
+  int best_move = candidates.front();
+  float best_value = -std::numeric_limits<float>::infinity();
+  for (int candidate : candidates) {
+    Utils::Board candidate_board = board;
+    const auto [row, col] = Utils::index_to_coordinate(candidate);
+    candidate_board[row][col] = Utils::BLACK;
+    auto evaluation = Network::evaluate(candidate_board, Utils::WHITE);
+    if (evaluation->second > best_value) {
+      best_value = evaluation->second;
+      best_move = candidate;
+    }
+  }
+  return best_move;
+}
+
+void GameManager::apply_move(Competitor &first, Competitor &second, int move_idx) const {
+  first.agent->apply_move(move_idx);
+  second.agent->apply_move(move_idx);
+}
+
+void GameManager::play_game() {
+  const AgentKind first_kind = select_agent("Competitor 1 (opening proposer)");
+  const AgentKind second_kind = select_agent("Competitor 2 (color chooser)");
+  Utils::Board initial_board{};
+
+  auto first = create_competitor("Competitor 1", Utils::BLACK, first_kind, initial_board);
+  auto second = create_competitor("Competitor 2", Utils::WHITE, second_kind, initial_board);
+  std::println("\n{} is {}.", first.name, agent_kind_name(first.kind));
+  std::println("{} is {}.", second.name, agent_kind_name(second.kind));
+  std::println("\n{} proposes the opening; {} chooses colors.", first.name, second.name);
+
+  const int center = Config::BOARD_SIZE / 2;
+  const int first_move = Utils::coordinate_to_index({center, center});
+  apply_move(first, second, first_move);
+  std::println("{} played {}{}.", competitor_label(first), static_cast<char>('A' + center), center + 1);
+  print_board(first.agent->last_move_board(), first_move);
+  print_win_rates(first, second, std::nullopt, false);
+
+  for (int move_number = 2; move_number <= 3; ++move_number) {
+    const auto color = move_number == 2 ? Utils::WHITE : Utils::BLACK;
+    const int radius = move_number == 2 ? 1 : 2;
+    const int move_idx = choose_opening_move(first, first.agent->last_move_board(), color, radius);
+    if (move_idx < 0) {
+      std::println("{} resigns during the opening. {} wins.", first.name, second.name);
+      print_win_rates(first, second, Utils::WHITE, false);
+      return;
+    }
+    apply_move(first, second, move_idx);
+    const auto [row, col] = Utils::index_to_coordinate(move_idx);
+    std::println("{} played {}{} as part of the opening.", competitor_label(first),
+                 static_cast<char>('A' + col), row + 1);
+    print_board(first.agent->last_move_board(), move_idx);
+    print_win_rates(first, second, std::nullopt, false);
   }
 
-  if (input == "pass") {
-    game.agent->apply_move(Network::PASS_IDX);
-    game.record.addMove(current_player, -1);
-    game.consecutive_passes++;
+  bool swap_colors = false;
+  if (second.kind == AgentKind::HUMAN) {
+    std::println("{} may choose either color:", second.name);
+    std::println("1. Black");
+    std::println("2. White");
+    swap_colors = ui.get_player_choice(1, 2, "Choose") == 1;
   } else {
-    auto coord_result = ui.parse_coordinate(input);
-    if (!coord_result.valid) {
-      ui.add_message(coord_result.error_message);
-      return; // Let player try again
+    const float white_win_rate = second.agent->get_win_rate();
+    swap_colors = white_win_rate < 0.5f;
+    std::println("{} chooses {} (estimated White win rate: {:.1f}%).", second.name,
+                 swap_colors ? "Black" : "White", white_win_rate * 100.0f);
+  }
+  if (swap_colors) {
+    std::swap(first.color, second.color);
+  }
+  std::println("Final colors: {} is {}; {} is {}.", first.name,
+               first.color == Utils::BLACK ? "Black" : "White", second.name,
+               second.color == Utils::BLACK ? "Black" : "White");
+
+  Utils::STONE_COLOR current_player = Utils::WHITE;
+  int move_count = 3;
+  while (move_count < Config::BOARD_SQUARES) {
+    if (move_count == 4 && current_player == Utils::BLACK) {
+      Competitor &black = competitor_for_color(first, second, Utils::BLACK);
+      Competitor &white = competitor_for_color(first, second, Utils::WHITE);
+      const auto candidates = get_fifth_move_candidates(black, black.agent->last_move_board());
+      if (candidates.empty()) {
+        std::println("{} resigns while offering the fifth move. {} wins.", black.name, white.name);
+        print_win_rates(first, second, Utils::WHITE, false);
+        return;
+      }
+      const int selected_move = choose_fifth_move(white, black.agent->last_move_board(), candidates);
+      apply_move(first, second, selected_move);
+      ++move_count;
+      const auto [row, col] = Utils::index_to_coordinate(selected_move);
+      std::println("{} offered {}{}; {} selected it.", competitor_label(black),
+                   static_cast<char>('A' + col), row + 1, competitor_label(white));
+      print_board(first.agent->last_move_board(), selected_move);
+      if (is_winning_move(first.agent->last_move_board(), selected_move, Utils::BLACK)) {
+        std::println("{} wins!", black.name);
+        print_win_rates(first, second, Utils::BLACK, false);
+        return;
+      }
+      print_win_rates(first, second, std::nullopt, false);
+      current_player = Utils::WHITE;
+      continue;
     }
 
-    if (game.agent->last_move_board()[coord_result.y][coord_result.x] != Utils::EMPTY) {
-      ui.add_message("Position already occupied!");
+    Competitor &competitor = competitor_for_color(first, second, current_player);
+    competitor.agent->generate_next_move();
+    const int move_idx = competitor.agent->next_move_idx();
+
+    if (move_idx < 0) {
+      if (competitor.kind != AgentKind::HUMAN) {
+        throw std::runtime_error(competitor.name + " returned no move");
+      }
+      const auto winner = current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK;
+      std::println("{} resigns. {} wins.", competitor.name,
+                   competitor_for_color(first, second, winner).name);
+      print_win_rates(first, second, winner, false);
       return;
     }
 
+    if (move_idx >= Config::BOARD_SQUARES) {
+      if (competitor.kind != AgentKind::HUMAN) {
+        throw std::runtime_error(competitor.name + " returned a move outside the board");
+      }
+      std::println("That coordinate is outside the board. Try again.");
+      continue;
+    }
+
+    const Utils::Board &board = first.agent->last_move_board();
+    const auto [row, col] = Utils::index_to_coordinate(move_idx);
+    if (board[row][col] != Utils::EMPTY) {
+      if (competitor.kind != AgentKind::HUMAN) {
+        throw std::runtime_error(competitor.name + " selected an occupied position");
+      }
+      std::println("That position is already occupied. Try again.");
+      continue;
+    }
+
     if (current_player == Utils::BLACK) {
-      ForbidChecker f(game.agent->last_move_board());
-      if (f.isForbidden(coord_result.index)) {
-        ui.add_message("Illegal move! This position is forbidden for Black.");
-        return;
+      ForbidChecker forbidden(board);
+      if (forbidden.isForbidden(move_idx)) {
+        if (competitor.kind != AgentKind::HUMAN) {
+          throw std::runtime_error(competitor.name + " selected a forbidden move for Black");
+        }
+        std::println("That move is forbidden for Black. Try again.");
+        continue;
       }
     }
 
-    game.agent->apply_move(coord_result.index);
-    game.record.addMove(current_player, coord_result.index);
-    game.consecutive_passes = 0;
-  }
-  ui.show_player_move(input);
-}
+    apply_move(first, second, move_idx);
+    ++move_count;
 
-void GameManager::handle_ai_turn(Utils::STONE_COLOR &current_player, int &move_count) {
-  if (move_count == 5) {
-    handle_fifth_move_ai(current_player, move_count);
-    return;
-  }
+    const char column = static_cast<char>('A' + col);
+    std::println("{} played {}{}.", competitor_label(competitor), column, row + 1);
+    print_board(first.agent->last_move_board(), move_idx);
 
-  ui.show_ai_thinking();
-  thinking_timer.startThinking();
-  auto start = std::chrono::high_resolution_clock::now();
+    if (is_winning_move(first.agent->last_move_board(), move_idx, current_player)) {
+      std::println("{} wins!", competitor.name);
+      print_win_rates(first, second, current_player, false);
+      return;
+    }
 
-  game.agent->generate_next_move();
-  int move_idx = game.agent->next_move_idx();
+    if (move_count == Config::BOARD_SQUARES) {
+      std::println("The game is a draw.");
+      print_win_rates(first, second, std::nullopt, true);
+      return;
+    }
 
-  auto end = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
-  thinking_timer.stopThinking();
-
-  ui.show_ai_move(move_idx, duration.count());
-  game.agent->apply_move(move_idx);
-  game.record.addMove(current_player, move_idx);
-
-  if (move_idx == Network::PASS_IDX) {
-    game.consecutive_passes++;
-  } else {
-    game.consecutive_passes = 0;
+    print_win_rates(first, second, std::nullopt, false);
+    current_player = current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK;
   }
 }
 
-void GameManager::handle_fifth_move_player(Utils::STONE_COLOR &current_player, int &move_count) {
-  ui.print_message("\n=== Fifth Move Selection (Player's Turn) ===");
-  int num_positions = ui.get_player_choice(2, 5, "How many positions do you want to offer? (2-5)");
+bool GameManager::is_winning_move(const Utils::Board &board, int move_idx, Utils::STONE_COLOR color) const {
+  const auto [row, col] = Utils::index_to_coordinate(move_idx);
+  static constexpr int directions[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
 
-  std::vector<int> player_moves;
-  ui.print_message("Please enter " + std::to_string(num_positions) + " coordinates:");
-  for (int i = 0; i < num_positions; i++) {
-    auto coord_result =
-        ui.get_user_coordinate(game.agent->last_move_board(), "Enter coordinate " + std::to_string(i + 1));
-    player_moves.push_back(coord_result.index);
-  }
-
-  ui.display_coordinate_list(player_moves, "You offered " + std::to_string(num_positions) + " positions:");
-  int ai_choice = ai_choose_from_player_moves(game.agent->last_move_board(), player_moves);
-
-  ui.print_message("AI chose position: " + ui.index_to_coordinate(ai_choice));
-  game.agent->apply_move(ai_choice);
-  game.record.addMove(current_player, ai_choice);
-  game.consecutive_passes = 0;
-}
-
-void GameManager::handle_fifth_move_ai(Utils::STONE_COLOR &current_player, int &move_count) {
-  ui.print_message("\n=== Fifth Move Selection (AI's Turn) ===");
-  int num_positions = ui.get_player_choice(2, 5, "How many positions do you want AI to offer? (2-5)");
-
-  std::vector<int> n_moves = ai_get_n_moves(game.agent->last_move_board(), num_positions);
-  ui.display_coordinate_list(n_moves, "AI suggests " + std::to_string(num_positions) + " possible moves:");
-
-  int choice_idx =
-      ui.get_player_choice(1, num_positions, "Please choose a move (1-" + std::to_string(num_positions) + ")");
-  int move_idx = n_moves[choice_idx - 1];
-
-  ui.print_message("You chose move " + std::to_string(choice_idx) + ".");
-  game.agent->apply_move(move_idx);
-  game.record.addMove(current_player, move_idx);
-  game.consecutive_passes = 0;
-}
-
-void GameManager::end_game(const std::string &reason) {
-  thinking_timer.stopGame();
-  ui.clear_screen();
-  ui.show_final_board(game.agent->last_move_board());
-
-  if (!reason.empty()) {
-    ui.print_message(reason);
-  }
-
-  ui.show_game_summary(thinking_timer.getTotalThinkingTime());
-  save_game_record();
-
-  ui.wait_for_key();
-  current_state = GameState::MAIN_MENU;
-}
-
-void GameManager::save_game_record() {
-  std::string result_str(game.record.getResult());
-
-  std::string filename =
-      "C5-" + settings.getString("Player name") + " vs " + settings.getString("AI name") + "-" + result_str + ".txt";
-  game.record.saveToFile(filename);
-  ui.show_game_record(game.record.toString(), filename);
-}
-
-void GameManager::apply_fixed_opening(Utils::Board &board, ConsoleUI::OpeningChoice choice) {
-  for (auto &row : board)
-    std::fill(row.begin(), row.end(), Utils::EMPTY);
-
-  switch (choice) {
-    case ConsoleUI::OpeningChoice::SUSEI:
-      board[7][7] = Utils::BLACK;
-      board[8][7] = Utils::WHITE;
-      board[9][9] = Utils::BLACK;
-      break;
-    case ConsoleUI::OpeningChoice::CHOSEI:
-      board[7][7] = Utils::BLACK;
-      board[8][8] = Utils::WHITE;
-      board[9][9] = Utils::BLACK;
-      break;
-    case ConsoleUI::OpeningChoice::RYUSEI:
-      board[7][7] = Utils::BLACK;
-      board[8][8] = Utils::WHITE;
-      board[5][9] = Utils::BLACK;
-      break;
-    case ConsoleUI::OpeningChoice::CUSTOM:
-      ui.print_message("\n=== Custom Opening Setup ===");
-      ui.print_message("First move is fixed at H8 (Black)");
-      board[7][7] = Utils::BLACK;
-      auto coord1 = ui.get_user_coordinate(board, "Enter White's move");
-      board[coord1.y][coord1.x] = Utils::WHITE;
-      auto coord2 = ui.get_user_coordinate(board, "Enter Black's second move");
-      board[coord2.y][coord2.x] = Utils::BLACK;
-      break;
-  }
-}
-
-bool GameManager::check_win(const Utils::Board &board, Utils::STONE_COLOR player) {
-  int dr[] = {0, 1, 1, 1};
-  int dc[] = {1, 0, 1, -1};
-
-  for (int r = 0; r < Config::BOARD_SIZE; ++r) {
-    for (int c = 0; c < Config::BOARD_SIZE; ++c) {
-      if (board[r][c] != player)
-        continue;
-      for (int d = 0; d < 4; ++d) {
-        int cnt = 0;
-        for (int k = -4; k <= 4; ++k) {
-          int nr = r + dr[d] * k, nc = c + dc[d] * k;
-          if (nr >= 0 && nr < Config::BOARD_SIZE && nc >= 0 && nc < Config::BOARD_SIZE && board[nr][nc] == player) {
-            cnt++;
-            if (cnt >= 5)
-              return true;
-          } else {
-            cnt = 0;
-          }
-        }
+  for (const auto &direction : directions) {
+    int count = 1;
+    for (int sign : {-1, 1}) {
+      int next_row = row + sign * direction[0];
+      int next_col = col + sign * direction[1];
+      while (next_row >= 0 && next_row < Config::BOARD_SIZE && next_col >= 0 &&
+             next_col < Config::BOARD_SIZE && board[next_row][next_col] == color) {
+        ++count;
+        next_row += sign * direction[0];
+        next_col += sign * direction[1];
       }
+    }
+    if (count >= 5) {
+      return true;
     }
   }
   return false;
 }
 
-bool GameManager::ai_should_swap(const Utils::Board &board) {
-  auto result = Network::evaluate(board, Utils::WHITE);
-  return result->second < 0.0f;
+void GameManager::print_board(const Utils::Board &board, int last_move_idx) const {
+  std::print("     ");
+  for (int col = 0; col < Config::BOARD_SIZE; ++col) {
+    std::print("{:2} ", static_cast<char>('A' + col));
+  }
+  std::println();
+
+  for (int row = 0; row < Config::BOARD_SIZE; ++row) {
+    std::print("{:2}  ", row + 1);
+    for (int col = 0; col < Config::BOARD_SIZE; ++col) {
+      const char cell = board[row][col] == Utils::BLACK ? 'X' : board[row][col] == Utils::WHITE ? 'O' : '.';
+      if (row * Config::BOARD_SIZE + col == last_move_idx) {
+        std::print(" \x1b[31m{}\x1b[0m ", cell);
+      } else {
+        std::print(" {} ", cell);
+      }
+    }
+    std::println(" {:2}", row + 1);
+  }
+  std::print("     ");
+  for (int col = 0; col < Config::BOARD_SIZE; ++col) {
+    std::print("{:2} ", static_cast<char>('A' + col));
+  }
+  std::println("\n");
 }
 
-std::vector<int> GameManager::ai_get_n_moves(const Utils::Board &board, int n) {
-  auto policy_result = Network::evaluate(board, Utils::BLACK);
-  std::vector<std::pair<int, float>> indexed_policy;
-  indexed_policy.reserve(Config::BOARD_SQUARES);
-  for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
-    indexed_policy.emplace_back(i, policy_result->first[i]);
-  }
-
-  ForbidChecker f(board);
-  for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
-    if (f.isForbidden(Utils::index_to_coordinate(i))) {
-      indexed_policy[i].second = -std::numeric_limits<float>::infinity();
-    }
-  }
-
-  std::partial_sort(indexed_policy.begin(), indexed_policy.begin() + n, indexed_policy.end(),
-                    [](const auto &a, const auto &b) { return a.second > b.second; });
-
-  std::vector<int> result;
-  result.reserve(n);
-  for (int i = 0; i < n; ++i) {
-    result.push_back(indexed_policy[i].first);
-  }
-  return result;
+void GameManager::print_win_rates(const Competitor &first, const Competitor &second,
+                                 std::optional<Utils::STONE_COLOR> winner, bool draw) const {
+  std::println("Win-rate estimates: {} {} | {} {}",
+               competitor_label(first), format_win_rate(first, winner, draw),
+               competitor_label(second), format_win_rate(second, winner, draw));
 }
 
-int GameManager::ai_choose_from_player_moves(const Utils::Board &board, const std::vector<int> &player_moves) {
-  auto result = Network::evaluate(board, Utils::BLACK);
-  auto &[pi, _] = *result;
-  int best_move = player_moves[0];
-  float best_value = -std::numeric_limits<float>::infinity();
-  for (int move : player_moves) {
-    if (pi[move] > best_value) {
-      best_value = pi[move];
-      best_move = move;
-    }
+std::string GameManager::format_win_rate(const Competitor &competitor,
+                                         std::optional<Utils::STONE_COLOR> winner, bool draw) const {
+  if (winner.has_value()) {
+    return *winner == competitor.color ? "100.0%" : "0.0%";
   }
-  return best_move;
+  if (draw) {
+    return "50.0%";
+  }
+  if (!competitor.agent->has_win_rate()) {
+    return "N/A (human)";
+  }
+
+  float rate = competitor.agent->get_win_rate();
+  if (competitor.agent->get_current_player() != competitor.color) {
+    rate = 1.0f - rate;
+  }
+  return std::format("{:.1f}%", std::clamp(rate, 0.0f, 1.0f) * 100.0f);
 }

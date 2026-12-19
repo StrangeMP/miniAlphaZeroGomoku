@@ -3,5 +3,8 @@
 *.o
 test/
 .*/
-build/
+build*/
 engine/
+.gitignore
+scatch/
+.gitignore

@@ -11,12 +11,6 @@ https://github.com/dhbloo/pytorch-nnue-trainer/blob/master/dataset/pipeline/forb
 #define BOARD_BOUNDARY 5
 #define MAX_BOARD_SIZE_BIT 5
 
-enum Color { BLACK, WHITE, EMPTY, WALL, COLOR_NB = 2 };
-
-constexpr Color Opponent(Color c) { return Color(c ^ 1); }
-
-enum ForbiddenType { FORBIDDEN_NONE, DOUBLE_THREE, DOUBLE_FOUR, OVERLINE };
-
 typedef uint16_t Pos;
 
 constexpr Pos MakePos(int x, int y) {
@@ -29,82 +23,57 @@ constexpr int CoordX(Pos pos) { return (pos >> MAX_BOARD_SIZE_BIT) - BOARD_BOUND
 
 constexpr int CoordY(Pos pos) { return (pos & ((1 << MAX_BOARD_SIZE_BIT) - 1)) - BOARD_BOUNDARY; }
 
-class Board {
-public:
-  static constexpr int MaxBoardSize = 1 << MAX_BOARD_SIZE_BIT;
-  static constexpr int MaxBoardCellCount = MaxBoardSize * MaxBoardSize;
-  static constexpr int MaxRealBoardSize = MaxBoardSize - 2 * BOARD_BOUNDARY;
-
-  Board(int width, int height);
-
-  bool isValid(Pos pos) const { return pos < MaxBoardCellCount; }
-  bool isEmpty(Pos pos) const { return get(pos) == EMPTY; }
-  Color get(Pos pos) const {
-    assert(isValid(pos));
-    return board[pos];
-  }
-  void set(Pos pos, Color color) {
-    assert(isValid(pos));
-    assert(get(pos) != WALL);
-    board[pos] = color;
-  }
-
-  ForbiddenType isForbidden(Pos pos);
-
-private:
-  Color board[MaxBoardCellCount];
-  int boardWidth, boardHeight;
-
-  // renju helpers
-  enum OpenFourType {
-    OF_NONE,
-    OF_TRUE /*_OOOO_*/,
-    OF_LONG /*O_OOO_O*/,
-  };
-  bool isFive(Pos pos, Color piece);
-  bool isFive(Pos pos, Color piece, int iDir);
-  bool isOverline(Pos pos, Color piece);
-  bool isFour(Pos pos, Color piece, int iDir);
-  OpenFourType isOpenFour(Pos pos, Color piece, int iDir);
-  bool isOpenThree(Pos pos, Color piece, int iDir);
-  bool isDoubleFour(Pos pos, Color piece);
-  bool isDoubleThree(Pos pos, Color piece);
-};
-
-inline Color stone2color(Utils::STONE_COLOR stone) {
-  switch (stone) {
-    case Utils::BLACK:
-      return BLACK;
-    case Utils::WHITE:
-      return WHITE;
-    default:
-      return EMPTY;
-  }
-}
-
 typedef int16_t Direction;
-const Direction DIRECTION[4] = {1, Board::MaxBoardSize - 1, Board::MaxBoardSize, Board::MaxBoardSize + 1};
+const Direction DIRECTION[4] = {1, (1 << MAX_BOARD_SIZE_BIT) - 1, 1 << MAX_BOARD_SIZE_BIT,
+                                (1 << MAX_BOARD_SIZE_BIT) + 1};
 
-Board::Board(int width, int height) : boardWidth(width), boardHeight(height) {
-  for (Pos pos = 0; pos < MaxBoardCellCount; pos++) {
-    int x = CoordX(pos), y = CoordY(pos);
-    board[pos] = x >= 0 && x < boardWidth && y >= 0 && y < boardHeight ? EMPTY : WALL;
+ForbidChecker::CheckBoard::CheckBoard(int width, int height) : boardWidth(width), boardHeight(height) {
+  assert(width <= Config::BOARD_SIZE && height <= Config::BOARD_SIZE);
+  board.fill(EMPTY);
+}
+
+bool ForbidChecker::CheckBoard::isValid(Pos pos) const { return pos < (1 << (MAX_BOARD_SIZE_BIT * 2)); }
+
+ForbidChecker::CheckBoard::Color ForbidChecker::CheckBoard::get(Pos pos) const {
+  assert(isValid(pos));
+  int x = CoordX(pos), y = CoordY(pos);
+  if (x < 0 || x >= boardWidth || y < 0 || y >= boardHeight)
+    return WALL;
+  return board[x * Config::BOARD_SIZE + y];
+}
+
+void ForbidChecker::CheckBoard::set(Pos pos, Utils::STONE_COLOR color) {
+  switch (color) {
+    case Utils::BLACK:
+      set(pos, BLACK);
+      break;
+    case Utils::WHITE:
+      set(pos, WHITE);
+      break;
+    default:
+      set(pos, EMPTY);
+      break;
   }
 }
 
-ForbiddenType Board::isForbidden(Pos pos) {
-  if (isDoubleThree(pos, BLACK))
-    return DOUBLE_THREE;
-  else if (isDoubleFour(pos, BLACK))
-    return DOUBLE_FOUR;
-  else if (isOverline(pos, BLACK))
-    return OVERLINE;
-  else
-    return FORBIDDEN_NONE;
+void ForbidChecker::CheckBoard::set(Pos pos, Color color) {
+  assert(isValid(pos));
+  int x = CoordX(pos), y = CoordY(pos);
+  assert(x >= 0 && x < boardWidth && y >= 0 && y < boardHeight);
+  assert(get(pos) != WALL);
+  board[x * Config::BOARD_SIZE + y] = color;
 }
 
-bool Board::isFive(Pos pos, Color piece) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isForbidden(Pos pos) {
+  if (isDoubleThree(pos, BLACK))
+    return true;
+  else if (isDoubleFour(pos, BLACK))
+    return true;
+  return isOverline(pos, BLACK);
+}
+
+bool ForbidChecker::CheckBoard::isFive(Pos pos, Color piece) {
+  if (get(pos) != EMPTY)
     return false;
 
   for (int iDir = 0; iDir < 4; iDir++) {
@@ -114,20 +83,20 @@ bool Board::isFive(Pos pos, Color piece) {
   return false;
 }
 
-bool Board::isFive(Pos pos, Color piece, int iDir) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isFive(Pos pos, Color piece, int iDir) {
+  if (get(pos) != EMPTY)
     return false;
 
   int i, j;
   int count = 1;
   for (i = 1; i < 6; i++) {
-    if (board[pos - DIRECTION[iDir] * i] == piece)
+    if (get(pos - DIRECTION[iDir] * i) == piece)
       count++;
     else
       break;
   }
   for (j = 1; j < 7 - i; j++) {
-    if (board[pos + DIRECTION[iDir] * j] == piece)
+    if (get(pos + DIRECTION[iDir] * j) == piece)
       count++;
     else
       break;
@@ -135,21 +104,21 @@ bool Board::isFive(Pos pos, Color piece, int iDir) {
   return count == 5;
 }
 
-bool Board::isOverline(Pos pos, Color piece) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isOverline(Pos pos, Color piece) {
+  if (get(pos) != EMPTY)
     return false;
 
   for (Direction dir : DIRECTION) {
     int i, j;
     int count = 1;
     for (i = 1; i < 6; i++) {
-      if (board[pos - dir * i] == piece)
+      if (get(pos - dir * i) == piece)
         count++;
       else
         break;
     }
     for (j = 1; j < 7 - i; j++) {
-      if (board[pos + dir * j] == piece)
+      if (get(pos + dir * j) == piece)
         count++;
       else
         break;
@@ -160,8 +129,8 @@ bool Board::isOverline(Pos pos, Color piece) {
   return false;
 }
 
-bool Board::isFour(Pos pos, Color piece, int iDir) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isFour(Pos pos, Color piece, int iDir) {
+  if (get(pos) != EMPTY)
     return false;
   else if (isFive(pos, piece))
     return false;
@@ -174,17 +143,17 @@ bool Board::isFour(Pos pos, Color piece, int iDir) {
     int i, j;
     for (i = 1; i < 5; i++) {
       Pos posi = pos - DIRECTION[iDir] * i;
-      if (board[posi] == piece)
+      if (get(posi) == piece)
         continue;
-      else if (board[posi] == EMPTY && isFive(posi, piece, iDir))
+      else if (get(posi) == EMPTY && isFive(posi, piece, iDir))
         four = true;
       break;
     }
     for (j = 1; !four && j < 6 - i; j++) {
       Pos posi = pos + DIRECTION[iDir] * j;
-      if (board[posi] == piece)
+      if (get(posi) == piece)
         continue;
-      else if (board[posi] == EMPTY && isFive(posi, piece, iDir))
+      else if (get(posi) == EMPTY && isFive(posi, piece, iDir))
         four = true;
       break;
     }
@@ -195,8 +164,8 @@ bool Board::isFour(Pos pos, Color piece, int iDir) {
     return false;
 }
 
-Board::OpenFourType Board::isOpenFour(Pos pos, Color piece, int iDir) {
-  if (board[pos] != EMPTY)
+ForbidChecker::CheckBoard::OpenFourType ForbidChecker::CheckBoard::isOpenFour(Pos pos, Color piece, int iDir) {
+  if (get(pos) != EMPTY)
     return OF_NONE;
   else if (isFive(pos, piece))
     return OF_NONE;
@@ -211,19 +180,19 @@ Board::OpenFourType Board::isOpenFour(Pos pos, Color piece, int iDir) {
 
     for (i = 1; i < 5; i++) {
       Pos posi = pos - DIRECTION[iDir] * i;
-      if (board[posi] == piece) {
+      if (get(posi) == piece) {
         count++;
         continue;
-      } else if (board[posi] == EMPTY)
+      } else if (get(posi) == EMPTY)
         five += isFive(posi, piece, iDir);
       break;
     }
     for (j = 1; five && j < 6 - i; j++) {
       Pos posi = pos + DIRECTION[iDir] * j;
-      if (board[posi] == piece) {
+      if (get(posi) == piece) {
         count++;
         continue;
-      } else if (board[posi] == EMPTY)
+      } else if (get(posi) == EMPTY)
         five += isFive(posi, piece, iDir);
       break;
     }
@@ -234,8 +203,8 @@ Board::OpenFourType Board::isOpenFour(Pos pos, Color piece, int iDir) {
     return OF_NONE;
 }
 
-bool Board::isOpenThree(Pos pos, Color piece, int iDir) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isOpenThree(Pos pos, Color piece, int iDir) {
+  if (get(pos) != EMPTY)
     return false;
   else if (isFive(pos, piece))
     return false;
@@ -248,18 +217,18 @@ bool Board::isOpenThree(Pos pos, Color piece, int iDir) {
     int i, j;
     for (i = 1; i < 5; i++) {
       Pos posi = pos - DIRECTION[iDir] * i;
-      if (board[posi] == piece)
+      if (get(posi) == piece)
         continue;
-      else if (board[posi] == EMPTY && isOpenFour(posi, piece, iDir) == OF_TRUE && !isDoubleFour(posi, piece) &&
+      else if (get(posi) == EMPTY && isOpenFour(posi, piece, iDir) == OF_TRUE && !isDoubleFour(posi, piece) &&
                !isDoubleThree(posi, piece))
         openthree = true;
       break;
     }
     for (j = 1; !openthree && j < 6 - i; j++) {
       Pos posi = pos + DIRECTION[iDir] * j;
-      if (board[posi] == piece)
+      if (get(posi) == piece)
         continue;
-      else if (board[posi] == EMPTY && isOpenFour(posi, piece, iDir) == OF_TRUE && !isDoubleFour(posi, piece) &&
+      else if (get(posi) == EMPTY && isOpenFour(posi, piece, iDir) == OF_TRUE && !isDoubleFour(posi, piece) &&
                !isDoubleThree(posi, piece))
         openthree = true;
       break;
@@ -271,8 +240,8 @@ bool Board::isOpenThree(Pos pos, Color piece, int iDir) {
     return false;
 }
 
-bool Board::isDoubleFour(Pos pos, Color piece) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isDoubleFour(Pos pos, Color piece) {
+  if (get(pos) != EMPTY)
     return false;
   else if (isFive(pos, piece))
     return false;
@@ -291,8 +260,8 @@ bool Board::isDoubleFour(Pos pos, Color piece) {
   return false;
 }
 
-bool Board::isDoubleThree(Pos pos, Color piece) {
-  if (board[pos] != EMPTY)
+bool ForbidChecker::CheckBoard::isDoubleThree(Pos pos, Color piece) {
+  if (get(pos) != EMPTY)
     return false;
   else if (isFive(pos, piece))
     return false;
@@ -309,20 +278,18 @@ bool Board::isDoubleThree(Pos pos, Color piece) {
   return false;
 }
 
-struct ForbidChecker::CheckBoard : Board {
-  using Board::Board;
-};
-
 ForbidChecker::ForbidChecker(const Utils::Board &board_)
-    : pboard(std::make_unique<CheckBoard>(Config::BOARD_SIZE, Config::BOARD_SIZE)) {
-  for (size_t r = 0; r < Config::BOARD_SIZE; ++r) {
-    for (size_t c = 0; c < Config::BOARD_SIZE; ++c) {
-      pboard->set(MakePos(r, c), stone2color(board_[r][c]));
+    : board(Config::BOARD_SIZE, Config::BOARD_SIZE) {
+  for (int r = 0; r < Config::BOARD_SIZE; ++r) {
+    for (int c = 0; c < Config::BOARD_SIZE; ++c) {
+      board.set(MakePos(r, c), board_[r][c]);
     }
   }
 }
 
-bool ForbidChecker::isForbidden(int x, int y) const { return pboard->isForbidden(MakePos(x, y)) != FORBIDDEN_NONE; }
+bool ForbidChecker::isForbidden(int x, int y) const {
+  return board.isForbidden(MakePos(x, y));
+}
 
 bool ForbidChecker::isForbidden(Utils::Coord pos) const {
   auto [x, y] = pos;

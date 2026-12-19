@@ -1,0 +1,3 @@
+[code_completion]
+statement_snippets = true
+bundle_overloads = false

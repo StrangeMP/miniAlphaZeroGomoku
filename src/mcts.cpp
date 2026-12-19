@@ -1,122 +1,241 @@
 #include "mcts.hpp"
 #include "forbid.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <new>
+#include <optional>
+#include <stdexcept>
 #include <tuple>
 
 namespace MCTS {
+struct MCTSNodeWrapper {
+  using Node = MCTSAgent::Node;
+};
+struct MCTSAgent::Node {
+  // Node evaluation states for handling thread collisions
+  enum class EXPANSION : uint32_t {
+    UNEXPANDED = 0, // Leaf node, not yet selected for evaluation
+    EXPANDING = 1,  // Currently being evaluated by a thread
+    EXPANDED = 2,   // Evaluation complete, network result available
+    END_NODE = 3
+  };
+  struct BackupFactors {
+    uint32_t collisions = 0;
+    EXPANSION expansion : 2;
+  };
+  struct Metrics {
+    uint32_t visit_count = 0;
+    float value_sum = 0.0f;
+  };
 
-// Initialize static member
-float Node::C_PUCT = 1.0f;
+  static constexpr float C_PUCT = 1.0f;
+  static constexpr float VIRTUAL_LOSS_VALUE = 1.0f;
+  Node *parent;
+  Utils::STONE_COLOR current_color;
+  Utils::STONE_COLOR opponent_color;
+  float prior_p;
+  int prior_action_idx;
+
+  std::atomic<BackupFactors> backup_factors{};
+  std::atomic<Metrics> metrics{};
+  static_assert(std::atomic<BackupFactors>::is_always_lock_free);
+  static_assert(std::atomic<Metrics>::is_always_lock_free);
+  Network::ResultPtr network_result; // Contains both policy and value from network
+
+  bool is_end_node_ = false;
+  std::array<bool, Config::BOARD_SQUARES> legal_moves;
+
+  class PerSlotSpinArray {
+    enum SlotState : uint8_t { Empty = 0, Constructing = 1, Constructed = 2 };
+    struct alignas(std::hardware_constructive_interference_size) Slot {
+      std::atomic<SlotState> flag = Empty;
+      std::unique_ptr<Node> item;
+    };
+    std::array<Slot, Config::BOARD_SQUARES> arr;
+
+  public:
+    Node *get(size_t idx) const {
+      const auto &slot = arr[idx];
+      auto state = slot.flag.load(std::memory_order::acquire);
+      while (state == Constructing) {
+        slot.flag.wait(Constructing, std::memory_order::acquire);
+        state = slot.flag.load(std::memory_order::acquire);
+      }
+      return state == Constructed ? slot.item.get() : nullptr;
+    }
+
+    Node *operator[](size_t idx) const { return get(idx); }
+
+    std::unique_ptr<Node> take(size_t idx) {
+      auto &slot = arr[idx];
+      auto state = slot.flag.load(std::memory_order::acquire);
+      while (state == Constructing)
+        state = slot.flag.load(std::memory_order::acquire);
+      if (state != Constructed) [[unlikely]] {
+        throw std::logic_error("Cannot take an unconstructed MCTS child");
+      }
+      return std::move(slot.item);
+    }
+
+    Node *try_construct_at(size_t idx, Node *parent_, float prior, Utils::STONE_COLOR turn, int action_idx,
+                           const Utils::Board &current_board) {
+      auto &slot = arr[idx];
+      SlotState ss = Empty;
+      if (slot.flag.compare_exchange_strong(ss, Constructing, std::memory_order::relaxed, std::memory_order::acquire)) {
+        slot.item = std::make_unique<Node>(parent_, prior, turn, action_idx);
+        slot.item->initialize(current_board);
+        // the construction is sequenced before the following release store,
+        // which issues the valid state of the node to other threads
+        // release synchronizes with other threads' get() and failed try_construct_at()
+        slot.flag.store(Constructed, std::memory_order::release);
+        slot.flag.notify_all(); // notify waiting threads that the node is constructed
+        return slot.item.get();
+      } else if (ss == Constructed) {
+        return slot.item.get();
+      } else { // Another thread is constructing, wait for it to finish
+        while (slot.flag.load(std::memory_order::acquire) == Constructing)
+          ;
+        return slot.item.get();
+      }
+    }
+  };
+  PerSlotSpinArray children;
+  float end_node_value = 0.0f; // Only used for terminal nodes (game ended)
+
+public:
+  // Constructor
+  Node(Node *parent_, float prior, Utils::STONE_COLOR turn, int action_idx);
+
+  void initialize(const Utils::Board &board);
+
+  // Helper methods to access policy and value
+  const Network::PolicyOut_T &policy() const;
+  float value() const;
+
+  // State checking methods
+  bool is_end_node() const;
+
+  // Node expansion and evaluation
+  void evaluate_with_network(const Utils::Board &board);
+
+  // MCTS operations
+  float score() const;
+  std::pair<int, Node *> select_child() const;
+
+private:
+  // Game state checking
+  std::pair<bool, float> check_ended(const Utils::Board &board) const;
+};
+} // namespace MCTS
+namespace {
+using namespace MCTS;
+using Node = MCTSNodeWrapper::Node;
+} // namespace
+
+namespace {
+using enum Node::EXPANSION;
+}
 
 // Node constructor implementation
-Node::Node(Node *parent_, float prior, Utils::STONE_COLOR turn, const Utils::Board &current_board, int action_idx)
+Node::Node(Node *parent_, float prior, Utils::STONE_COLOR turn, int action_idx)
     : parent(parent_), current_color(turn), opponent_color(turn == Utils::BLACK ? Utils::WHITE : Utils::BLACK),
-      prior_p(prior), board_state(current_board), prior_action_idx(action_idx) {
+      prior_p(prior), prior_action_idx(action_idx) {
+  backup_factors.store({0, EXPANSION::UNEXPANDED}, std::memory_order_relaxed);
+  is_end_node_ = false;
+  end_node_value = 0.0f;
+}
+
+void Node::initialize(const Utils::Board &board) {
   bool game_ended = false;
   float game_result = 0.0f;
-  if (prior_action_idx != -1) { // this is not the initial board node
-    if (prior_action_idx == Network::PASS_IDX) {
-      // Pass move: inherit board state, switch colors, check for consecutive passes
-      is_pass_move = true;
-      std::tie(game_ended, game_result) = check_consecutive_passes();
-    } else {
-      // Regular move: place stone and check for win
-      is_pass_move = false;
-      auto [r, c] = Utils::index_to_coordinate(prior_action_idx);
-      board_state[r][c] = opponent_color; // apply the move to the board state
-      std::tie(game_ended, game_result) = ended();
+  if (prior_action_idx != -1)
+    std::tie(game_ended, game_result) = check_ended(board);
+
+  std::optional<ForbidChecker> forbid_checker;
+  if (current_color == Utils::BLACK) {
+    forbid_checker.emplace(board);
+  }
+
+  int legal_count = 0;
+  int empty_count = 0;
+  for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
+    auto [r, c] = Utils::index_to_coordinate(i);
+    bool legal = board[r][c] == Utils::EMPTY;
+    empty_count += legal;
+    if (legal && forbid_checker && forbid_checker->isForbidden(i)) {
+      legal = false;
     }
+    legal_moves[i] = legal;
+    legal_count += legal;
+  }
+
+  bool board_full = empty_count == 0;
+  if (!game_ended && legal_count == 0) {
+    game_ended = true;
+    game_result = board_full ? 0.0f : -1.0f;
   }
 
   if (game_ended) {
-    is_end_node = true;
+    is_end_node_ = true;
     end_node_value = game_result;
-    state.store(NodeState::EXPANDED); // Terminal nodes are considered expanded
+    backup_factors.store({0, EXPANSION::END_NODE}, std::memory_order_relaxed);
     // No network result needed for terminal nodes
   } else {
     // CRITICAL: Don't evaluate immediately to fix virtual loss timing
     // Network evaluation will happen AFTER virtual loss is applied
-    is_end_node = false;
+    is_end_node_ = false;
     end_node_value = 0.0f;
-    state.store(NodeState::UNEXPANDED);
+    backup_factors.store({0, EXPANSION::UNEXPANDED}, std::memory_order_relaxed);
     // network_result will be set during evaluation
-  }
-
-  legal_moves = Utils::legal_moves(board_state);
-  if (current_color == Utils::BLACK) {
-    ForbidChecker fpf(board_state);
-    for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
-      if (fpf.isForbidden(i)) {
-        legal_moves[i] = false;
-      }
-    }
   }
 }
 
+bool Node::is_end_node() const { return is_end_node_; }
+
 // Helper methods to access policy and value
 const Network::PolicyOut_T &Node::policy() const {
-  if (is_end_node || !network_result) {
-    throw std::runtime_error("Invalid access to policy of end node or unevaluated node");
-  }
+  // policy() is only called by select_child() on a non-end node that has been evaluated, so network_result must be
+  // valid
   return network_result->first;
 }
 
 float Node::value() const {
-  if (is_end_node) {
+  if (is_end_node()) {
     return end_node_value;
   }
-  if (!network_result) {
-    throw std::runtime_error("Invalid access to value of unevaluated node");
-  }
+  // value() is only called by backup_from() on a evaluated node, so network_result must be valid
   return network_result->second;
 }
 
-// State checking methods
-bool Node::is_evaluated() const { 
-  return state.load() == NodeState::EXPANDED; 
-}
-
-bool Node::is_expanding() const { 
-  return state.load() == NodeState::EXPANDING; 
-}
-
-bool Node::is_unexpanded() const { 
-  return state.load() == NodeState::UNEXPANDED; 
-}
-
-// Atomically claim this node for expansion
-bool Node::try_claim_for_expansion() {
-  NodeState expected = NodeState::UNEXPANDED;
-  return state.compare_exchange_strong(expected, NodeState::EXPANDING);
-}
-
 // Evaluate this node with network (MUST be called after successfully claiming)
-void Node::evaluate_with_network() {
-  if (is_end_node)
+void Node::evaluate_with_network(const Utils::Board &board) {
+  if (is_end_node())
     return; // End nodes don't need network evaluation
 
-  // This should only be called after try_claim_for_expansion() returned true
-  // The node should be in EXPANDING state
-  assert(state.load() == NodeState::EXPANDING);
-
   // Move the network result directly (no copying!)
-  network_result = Network::evaluate(board_state, current_color);
+  network_result = Network::evaluate(board, current_color);
 
-  // Mark as expanded - evaluation complete
-  state.store(NodeState::EXPANDED);
+  auto bfs = backup_factors.load(std::memory_order::relaxed);
+  while (true) {
+    assert(bfs.expansion == EXPANSION::EXPANDING);
+    BackupFactors expanded{bfs.collisions, EXPANSION::EXPANDED};
+    if (backup_factors.compare_exchange_weak(bfs, expanded, std::memory_order::acq_rel, std::memory_order::relaxed)) {
+      break;
+    }
+  }
 }
 
 float Node::score() const {
-  if (parent == nullptr) {
+  if (parent == nullptr) [[unlikely]] {
     throw std::runtime_error("Calling score() on root node");
   }
-  int visit_count_of_node = visit_count.load();
-  float value_sum_of_node = value_sum.load();
-  int parent_visit_count = parent->visit_count.load();
-  float q = (visit_count_of_node == 0) ? 0.0f : value_sum_of_node / static_cast<float>(visit_count_of_node);
-  float u = C_PUCT * prior_p * std::sqrt(static_cast<float>(parent_visit_count)) / (1.0f + visit_count_of_node);
+  auto [visit_count, value_sum] = metrics.load(std::memory_order_relaxed);
+  auto [parent_visit_count, _] = parent->metrics.load(std::memory_order_relaxed);
+  // Values are stored from this node's perspective; selection uses the parent's perspective.
+  float q = (visit_count == 0) ? 0.0f : -value_sum / static_cast<float>(visit_count);
+  float u = C_PUCT * prior_p * std::sqrt(static_cast<float>(parent_visit_count)) / (1.0f + visit_count);
   return q + u;
 }
 
@@ -124,100 +243,153 @@ std::pair<int, Node *> Node::select_child() const {
   Node *best_child = nullptr;
   int best_action_idx = -1;
   float max_score = -std::numeric_limits<float>::infinity();
-
-  int current_node_total_visits = this->visit_count.load();
+  int current_node_total_visits = this->metrics.load(std::memory_order_relaxed).visit_count;
 
   // Check regular moves
   for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
     if (!legal_moves[i])
       continue;
 
-    float score = (children[i] != nullptr)
-                      ? children[i]->score()
+    auto child_ptr = children.get(i);
+    float score = (child_ptr != nullptr)
+                      ? child_ptr->score()
                       : C_PUCT * policy()[i] * std::sqrt(static_cast<float>(current_node_total_visits));
 
     if (score > max_score) {
       max_score = score;
-      best_child = children[i].get();
+      best_child = child_ptr;
       best_action_idx = i;
     }
-  }
-
-  // Check pass move (always legal)
-  int pass_idx = Network::PASS_IDX;
-  float pass_score = (children[pass_idx] != nullptr)
-                         ? children[pass_idx]->score()
-                         : C_PUCT * policy()[pass_idx] * std::sqrt(static_cast<float>(current_node_total_visits));
-
-  if (pass_score > max_score) {
-    max_score = pass_score;
-    best_child = children[pass_idx].get();
-    best_action_idx = pass_idx;
   }
 
   return {best_action_idx, best_child};
 }
 
-void Node::apply_virtual_loss(int n) {
-  visit_count.fetch_add(n);
-  value_sum.fetch_add(n * VIRTUAL_LOSS_VALUE);
+namespace {
+void apply_virtual_loss(Node *node) {
+  using Metrics = Node::Metrics;
+  Metrics old_metrics = node->metrics.load(std::memory_order::relaxed);
+  Metrics new_metrics;
+  do {
+    new_metrics = {old_metrics.visit_count + 1U, old_metrics.value_sum + Node::VIRTUAL_LOSS_VALUE};
+  } while (!node->metrics.compare_exchange_weak(old_metrics, new_metrics, //
+                                                std::memory_order::relaxed, std::memory_order::relaxed));
 }
 
-void Node::backup_after_evaluation(float backup_value) {
-  Node *current = this;
-  auto v = backup_value;
-  auto bf = backup_factor.load();
-  backup_factor.store(0);
+template <bool from_end_node> void backup_from(Node *node) {
+  Node *current = node;
+  auto backup_value = node->value();
+  auto collisions = from_end_node ? 0 : node->backup_factors.load(std::memory_order::relaxed).collisions;
+  // Replace this evaluation's virtual loss and remove losses from colliding paths.
+  float virtual_loss_count = static_cast<float>(collisions) + 1.0f;
+  float delta_value[2] = {
+      backup_value - Node::VIRTUAL_LOSS_VALUE * virtual_loss_count, // perspective of this node
+      -backup_value - Node::VIRTUAL_LOSS_VALUE * virtual_loss_count // perspective of parent node
+  };
+  uint32_t collision_visits = collisions;
 
-  auto added_visit_count = bf;
-  auto added_value_sum = bf * VIRTUAL_LOSS_VALUE;
-
-  auto final_visit_count = 1 + bf;
-  auto final_value_sum = final_visit_count * backup_value;
-
-  auto delta_visit_count = final_visit_count - added_visit_count;
-  auto delta_value_sum = final_value_sum - added_value_sum;
-
-  while (current != nullptr) {
-    current->visit_count.fetch_add(delta_visit_count);
-    current->value_sum.fetch_add(delta_value_sum);
-    v *= -1.0f;
-    current = current->parent;
+  for (int i = 0; current != nullptr; i = (i + 1) % 2, current = current->parent) {
+    auto old_metrics = current->metrics.load(std::memory_order::relaxed);
+    Node::Metrics new_metrics;
+    do {
+      new_metrics = {old_metrics.visit_count - collision_visits, old_metrics.value_sum + delta_value[i]};
+    } while (!current->metrics.compare_exchange_weak(old_metrics, new_metrics, //
+                                                     std::memory_order::relaxed, std::memory_order::relaxed));
   }
 }
 
-void Node::backup_end_node(float backup_value) {
-  Node *current = this;
-  auto v = backup_value;
+void backup_after_evaluation(Node *node) { backup_from<false>(node); }
+void backup_from_end_node(Node *node) { backup_from<true>(node); }
 
-  auto added_visit_count = 1;
-  auto added_value_sum = VIRTUAL_LOSS_VALUE;
-
-  auto final_visit_count = 1;
-  auto final_value_sum = backup_value;
-
-  auto delta_visit_count = final_visit_count - added_visit_count; // this is always 0
-  auto delta_value_sum = final_value_sum - added_value_sum;
-
-  while (current != nullptr) {
-    // current->visit_count.fetch_add(delta_visit_count); // this is always 0
-    current->value_sum.fetch_add(delta_value_sum);
-    v *= -1.0f;
-    current = current->parent;
+Node::EXPANSION acquire_for_expansion(Node *node) {
+  if (node->is_end_node()) {
+    return END_NODE;
+  }
+  using BF = Node::BackupFactors;
+  BF old_bfs = node->backup_factors.load(std::memory_order::acquire); // See below for reasoning about acquire semantics
+  while (true) {
+    switch (old_bfs.expansion) {
+      case UNEXPANDED: {
+        BF new_bfs{old_bfs.collisions, EXPANDING};
+        if (node->backup_factors.compare_exchange_strong(
+                old_bfs, new_bfs,
+                // If successful, synchronization is deferred to evaluate_with_network()'s release store.
+                // If failed, it is possible that another thread finished evaluation and released the network result
+                // while this CAS was in progress. In that case, the acquire semantics here will synchronize with the
+                // release store in evaluate_with_network(), ensuring that the thread sees the network result.
+                std::memory_order::relaxed, std::memory_order::acquire)) {
+          return UNEXPANDED;
+        }
+        break;
+      }
+      case EXPANDING: {
+        BF new_bfs{old_bfs.collisions + 1U, EXPANDING};
+        if (node->backup_factors.compare_exchange_strong(
+                old_bfs, new_bfs,
+                // If successful, this thread is leaving the current leaf, because it applies virtual loss with relaxed
+                // semantics, it must release all previous writes to make its updates to ancestor nodes along the path
+                // visible to other threads. Reasoning for using acquire for failed CAS is the same as above.
+                std::memory_order::release, std::memory_order::acquire)) {
+          return EXPANDING;
+        }
+        break;
+      }
+      default:
+        return old_bfs.expansion;
+    }
   }
 }
 
-// Check for consecutive passes (draw condition)
-std::pair<bool, float> Node::check_consecutive_passes() const {
-  // If this is a pass move and parent also made a pass, it's a draw
-  if (parent != nullptr && parent->is_pass_move) {
-    return {true, 0.0f}; // Draw
+bool try_simulate(Node *node, Utils::Board &thread_board) {
+  while (true) {
+    apply_virtual_loss(node);
+    switch (acquire_for_expansion(node)) {
+      case UNEXPANDED:
+        node->evaluate_with_network(thread_board);
+        backup_after_evaluation(node);
+        return true;
+      case EXPANDING:
+        return false;
+      case EXPANDED: {
+        auto [best_action_idx, next_node] = node->select_child();
+        if (best_action_idx < 0) [[unlikely]] {
+          throw std::logic_error("Expanded MCTS node has no legal moves");
+        }
+        auto [r, c] = Utils::index_to_coordinate(best_action_idx);
+        thread_board[r][c] = node->current_color;
+        if (next_node == nullptr) {
+          auto child_ptr = node->children.get(best_action_idx);
+          if (child_ptr == nullptr) { // one of get() above and try_construct_at() below must have happened after the
+                                      // node's constructor finishes, so later accesses to the node's data are safe
+            child_ptr = node->children.try_construct_at(best_action_idx, node, node->policy()[best_action_idx],
+                                                        node->opponent_color, best_action_idx, thread_board);
+          }
+          next_node = child_ptr;
+        }
+        node = next_node;
+        break;
+      }
+      case END_NODE:
+        backup_from_end_node(node);
+        return true;
+    }
   }
-  return {false, 0.0f}; // Game continues
+}
+
+} // namespace
+
+void MCTSAgent::run_single_simulation(Utils::Board &thread_board) {
+  Node *node = &root_node();
+  while (true) {
+    thread_board = root_board;
+    if (try_simulate(node, thread_board)) {
+      return;
+    }
+  }
 }
 
 // Private method: check if game has ended
-std::pair<bool, float> Node::ended() const {
+std::pair<bool, float> Node::check_ended(const Utils::Board &board) const {
   const int B_SIZE = Config::BOARD_SIZE;
   const auto [R, C] = Utils::index_to_coordinate(prior_action_idx);
   static constexpr int STONES_TO_WIN = 5;
@@ -232,7 +404,7 @@ std::pair<bool, float> Node::ended() const {
     for (int k = 1; k < STONES_TO_WIN; ++k) {
       int nr = R + k * dr[i];
       int nc = C + k * dc[i];
-      if (nr >= 0 && nr < B_SIZE && nc >= 0 && nc < B_SIZE && board_state[nr][nc] == opponent_color) {
+      if (nr >= 0 && nr < B_SIZE && nc >= 0 && nc < B_SIZE && board[nr][nc] == opponent_color) {
         count++;
       } else {
         break;
@@ -243,7 +415,7 @@ std::pair<bool, float> Node::ended() const {
     for (int k = 1; k < STONES_TO_WIN; ++k) {
       int nr = R - k * dr[i];
       int nc = C - k * dc[i];
-      if (nr >= 0 && nr < B_SIZE && nc >= 0 && nc < B_SIZE && board_state[nr][nc] == opponent_color) {
+      if (nr >= 0 && nr < B_SIZE && nc >= 0 && nc < B_SIZE && board[nr][nc] == opponent_color) {
         count++;
       } else {
         break;
@@ -259,7 +431,7 @@ std::pair<bool, float> Node::ended() const {
   bool board_full = true;
   for (int r = 0; r < B_SIZE; ++r) {
     for (int c = 0; c < B_SIZE; ++c) {
-      if (board_state[r][c] == Utils::EMPTY) {
+      if (board[r][c] == Utils::EMPTY) {
         board_full = false;
         break;
       }
@@ -280,16 +452,19 @@ std::pair<bool, float> Node::ended() const {
 // MCTSAgent implementations
 
 MCTSAgent::MCTSAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, const GameSettings &settings)
-    : last_root(std::make_unique<Node>(nullptr, 1.0f, player_color, initial_board, -1)), root_ptr(&last_root),
+    : root_ptr(std::make_unique<Node>(nullptr, 1.0f, player_color, -1)), root_board(initial_board),
       num_threads(settings.getInt("Thread count")), target_simulations(settings.getInt("MCTS simulations per move")) {
   // Root node should be evaluated immediately (no race condition for root)
-  if (!root_node().is_end_node && root_node().try_claim_for_expansion()) {
-    root_node().evaluate_with_network();
+  auto &root = root_node();
+  root.initialize(root_board);
+  if (!root.is_end_node()) {
+    root.backup_factors.store({0, EXPANDING});
+    root.evaluate_with_network(root_board);
   }
 }
 
 MCTSAgent::~MCTSAgent() {
-  stop_search.store(true);
+  stop_search.store(true, std::memory_order::release);
   for (auto &thread : worker_threads) {
     if (thread && thread->joinable()) {
       thread->join();
@@ -298,91 +473,50 @@ MCTSAgent::~MCTSAgent() {
 }
 
 // Root node access
-Node &MCTSAgent::root_node() { 
-  return *(*root_ptr); 
-}
+Node &MCTSAgent::root_node() { return *root_ptr; }
 
-const Node &MCTSAgent::root_node() const { 
-  return *(*root_ptr); 
-}
+const Node &MCTSAgent::root_node() const { return *root_ptr; }
 
 // Agent interface methods
-const Utils::Board &MCTSAgent::last_move_board() const { 
-  return root_node().board_state; 
-}
+const Utils::Board &MCTSAgent::last_move_board() const { return root_board; }
 
-Utils::STONE_COLOR MCTSAgent::get_current_player() const { 
-  return root_node().current_color; 
-}
+Utils::STONE_COLOR MCTSAgent::get_current_player() const { return root_node().current_color; }
 
 float MCTSAgent::get_win_rate() const {
-  if (root_node().is_end_node) {
-    return root_node().value();
+  auto &root = root_node();
+  if (root.is_end_node()) {
+    return std::clamp((root.value() + 1.0f) / 2.0f, 0.0f, 1.0f);
   }
-  return root_node().value_sum.load() / root_node().visit_count.load();
+  auto [visit_count, value_sum] = root.metrics.load();
+  if (visit_count == 0) {
+    return std::clamp((root.value() + 1.0f) / 2.0f, 0.0f, 1.0f);
+  }
+  return std::clamp((value_sum / visit_count + 1.0f) / 2.0f, 0.0f, 1.0f);
 }
 
-void MCTSAgent::generate_next_move() {
-  run_mcts();
-}
+void MCTSAgent::generate_next_move() { run_mcts(); }
 
 void MCTSAgent::worker_loop() {
-  while (!stop_search.load()) {
-    if (simulations_completed.load() >= target_simulations) {
+  Utils::Board thread_board = root_board;
+  while (!stop_search.load(std::memory_order::acquire)) {
+    int simulations = simulations_started.load(std::memory_order::relaxed);
+    while (simulations < target_simulations &&
+           !simulations_started.compare_exchange_weak(simulations, simulations + 1, std::memory_order::relaxed,
+                                                      std::memory_order::relaxed)) {
+    }
+    if (simulations >= target_simulations) {
       break;
     }
 
-    run_single_simulation();
-    simulations_completed.fetch_add(1);
-  }
-}
-
-void MCTSAgent::run_single_simulation() {
-  Node *node = &root_node();
-  float backup_value = 0.0f;
-  // --- Phase 1: Descend through the EXPANDED part of the tree ---
-  while (node->is_evaluated() && !node->is_end_node) {
-    node->apply_virtual_loss(1);
-    auto [best_action_idx, next_node] = node->select_child();
-    if (next_node == nullptr) {
-      std::lock_guard<std::mutex> lock(node->node_mutex);
-      auto &child_ptr = node->children[best_action_idx];
-      if (child_ptr == nullptr) {
-        child_ptr = std::make_unique<Node>(node, node->policy()[best_action_idx], node->opponent_color,
-                                           node->board_state, best_action_idx);
-      }
-      node = child_ptr.get();
-    } else {
-      node = next_node;
-    }
-  }
-  // Handle the edge node
-  node->apply_virtual_loss(1);
-  if (node->is_end_node) { // terminal node
-    node->backup_end_node(node->value());
-    return;
-  } else if (node->is_expanding()) { // expanding node, no value to backpropagate
-    node->backup_factor.fetch_add(1);
-    return;
-  } else {
-    // unexpanded node, try to claim and evaluate
-    if (node->try_claim_for_expansion()) {
-      node->evaluate_with_network();
-      backup_value = node->value();
-      node->backup_after_evaluation(backup_value);
-      return;
-    } else {
-      // failed to claim, another thread is evaluating this node
-      // this is an expanding node, no value to backpropagate
-      node->backup_factor.fetch_add(1);
-      return;
-    }
+    run_single_simulation(thread_board);
+    simulations_completed.fetch_add(1, std::memory_order::release);
   }
 }
 
 void MCTSAgent::run_mcts() {
-  simulations_completed.store(0);
-  stop_search.store(false);
+  simulations_started.store(0, std::memory_order::release);
+  simulations_completed.store(0, std::memory_order::release);
+  stop_search.store(false, std::memory_order::release);
 
   // Start worker threads
   worker_threads.clear();
@@ -398,18 +532,15 @@ void MCTSAgent::run_mcts() {
   }
 }
 
-int MCTSAgent::last_move_idx() const { 
-  return root_node().prior_action_idx; 
-}
+int MCTSAgent::last_move_idx() const { return root_node().prior_action_idx; }
 
 int MCTSAgent::next_move_idx() const {
   const auto &root = root_node();
   int max_visits = -1;
   int best_move_idx = -1;
-  // Check all moves including pass move
-  for (int i = 0; i <= Config::BOARD_SQUARES; ++i) {
+  for (int i = 0; i < Config::BOARD_SQUARES; ++i) {
     if (root.children[i] != nullptr) {
-      int child_visits = root.children[i]->visit_count.load();
+      int child_visits = root.children[i]->metrics.load().visit_count;
       if (child_visits > max_visits) {
         max_visits = child_visits;
         best_move_idx = i;
@@ -420,58 +551,30 @@ int MCTSAgent::next_move_idx() const {
 }
 
 void MCTSAgent::apply_move(int move_idx) {
-  stop_search.store(true);
+  auto &old_root = this->root_node();
+  if (move_idx < 0 || move_idx >= Config::BOARD_SQUARES) {
+    throw std::out_of_range("MCTS move index is outside the board");
+  }
+  if (!old_root.legal_moves[move_idx]) {
+    throw std::invalid_argument("MCTS move is not legal in the current position");
+  }
+
   for (auto &thread : worker_threads) {
     if (thread && thread->joinable()) {
       thread->join();
     }
   }
   worker_threads.clear();
-
-  last_root = std::move(*root_ptr);
-  auto &new_root = last_root->children[move_idx];
-  if (new_root == nullptr) {
-    new_root = std::make_unique<Node>(nullptr, 1.0f, last_root->opponent_color, last_root->board_state, move_idx);
+  auto [r, c] = Utils::index_to_coordinate(move_idx);
+  root_board[r][c] = old_root.current_color;
+  if (old_root.children.get(move_idx) == nullptr) {
+    old_root.children.try_construct_at(move_idx, nullptr, 1.0f, old_root.opponent_color, move_idx, root_board);
   }
-  root_ptr = &new_root;
-  new_root->parent = nullptr; // reset parent to nullptr for the new root
+  root_ptr = old_root.children.take(move_idx);
+  root_ptr->parent = nullptr; // reset parent to nullptr for the new root
   // Ensure new root is evaluated (no race condition for root)
-  if (!new_root->is_end_node && new_root->try_claim_for_expansion()) {
-    new_root->evaluate_with_network();
+  if (!root_ptr->is_end_node()) {
+    root_ptr->backup_factors.store({0, EXPANDING});
+    root_ptr->evaluate_with_network(root_board);
   }
 }
-
-void MCTSAgent::undo_last_move() {
-  stop_search.store(true);
-  for (auto &thread : worker_threads) {
-    if (thread && thread->joinable()) {
-      thread->join();
-    }
-  }
-  worker_threads.clear();
-  root_node().parent = last_root.get();
-  root_ptr = &last_root;
-}
-
-// Helper methods
-bool MCTSAgent::is_pass_move(int move_idx) const { 
-  return move_idx == Network::PASS_IDX; 
-}
-
-Utils::STONE_COLOR MCTSAgent::last_move_color() const { 
-  return root_node().current_color; 
-}
-
-Utils::STONE_COLOR MCTSAgent::next_move_color() const { 
-  return root_node().opponent_color; 
-}
-
-int MCTSAgent::get_simulations_completed() const { 
-  return simulations_completed.load(); 
-}
-
-void MCTSAgent::set_num_threads(int new_num_threads) { 
-  num_threads = new_num_threads; 
-}
-
-} // namespace MCTS

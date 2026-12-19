@@ -1,11 +1,12 @@
 #pragma once
 
 #include "ConsoleUI.hpp"
-#include "GameRecord.hpp"
 #include "GameSettings.hpp"
-#include "ThinkingTimer.hpp"
-#include "mcts.hpp"
-#include "network.hpp"
+#include "agent.hpp"
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 class GameManager {
 public:
@@ -13,45 +14,34 @@ public:
   void run();
 
 private:
-  using AgentType = MCTS::MCTSAgent;
-  // using AgentType = NetworkAgent;
+  enum class AgentKind { MCTS = 1, NETWORK, HUMAN };
 
-  enum class GameState { MAIN_MENU, SETTINGS, GAME_SETUP, GAME_PLAYING, EXIT };
+  struct Competitor {
+    std::string name;
+    Utils::STONE_COLOR color;
+    AgentKind kind;
+    std::unique_ptr<Agent> agent;
+  };
 
-  GameState current_state;
   GameSettings settings;
   ConsoleUI ui;
-  ThinkingTimer thinking_timer;
 
-  // Game-specific state
-  struct PlayState {
-    bool player_is_black;
-    bool game_ended;
-    GomokuRecord::GomokuGameRecord record;
-    int consecutive_passes;
-    std::unique_ptr<AgentType> agent;
-  } game;
-
-  void handle_main_menu();
-  void handle_settings();
-  void handle_game_setup();
-  void handle_game_play();
-
-  void initialize_game();
-  void game_loop();
-  void end_game(const std::string &reason);
-  void save_game_record();
-
-  void apply_fixed_opening(Utils::Board &board, ConsoleUI::OpeningChoice choice);
-  bool check_win(const Utils::Board &board, Utils::STONE_COLOR player);
-
-  // AI-specific logic
-  bool ai_should_swap(const Utils::Board &board);
-  std::vector<int> ai_get_n_moves(const Utils::Board &board, int n);
-  int ai_choose_from_player_moves(const Utils::Board &board, const std::vector<int> &player_moves);
-
-  void handle_player_turn(Utils::STONE_COLOR &current_player, int &move_count);
-  void handle_ai_turn(Utils::STONE_COLOR &current_player, int &move_count);
-  void handle_fifth_move_player(Utils::STONE_COLOR &current_player, int &move_count);
-  void handle_fifth_move_ai(Utils::STONE_COLOR &current_player, int &move_count);
+  AgentKind select_agent(const std::string &competitor_name);
+  std::string agent_kind_name(AgentKind kind) const;
+  std::string competitor_label(const Competitor &competitor) const;
+  Competitor create_competitor(const std::string &name, Utils::STONE_COLOR color, AgentKind kind,
+                               const Utils::Board &initial_board);
+  Competitor &competitor_for_color(Competitor &first, Competitor &second, Utils::STONE_COLOR color) const;
+  int choose_opening_move(Competitor &opener, const Utils::Board &board, Utils::STONE_COLOR color, int radius);
+  std::vector<int> get_fifth_move_candidates(Competitor &black, const Utils::Board &board);
+  int choose_fifth_move(Competitor &white, const Utils::Board &board, const std::vector<int> &candidates);
+  bool is_legal_move(const Utils::Board &board, int move_idx, Utils::STONE_COLOR color) const;
+  void apply_move(Competitor &first, Competitor &second, int move_idx) const;
+  void play_game();
+  bool is_winning_move(const Utils::Board &board, int move_idx, Utils::STONE_COLOR color) const;
+  void print_board(const Utils::Board &board, int last_move_idx) const;
+  void print_win_rates(const Competitor &black, const Competitor &white,
+                       std::optional<Utils::STONE_COLOR> winner, bool draw) const;
+  std::string format_win_rate(const Competitor &competitor,
+                              std::optional<Utils::STONE_COLOR> winner, bool draw) const;
 };

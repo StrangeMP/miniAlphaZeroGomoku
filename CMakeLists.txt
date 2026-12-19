@@ -3,13 +3,13 @@ cmake_minimum_required(VERSION 3.18)
 set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9" CACHE PATH "CUDA Toolkit root directory")
 # Set TensorRT path
 set(TENSORRT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/TensorRT/TensorRT-10.12.0.36" CACHE PATH "TensorRT root directory")
-project(miniAlphaZeroGomoku LANGUAGES CXX CUDA)
+project(miniAlphaZeroGomoku LANGUAGES CXX)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+find_package(CUDAToolkit REQUIRED)
 
 # Set C++ and CUDA standards
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 23)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # Set a default build type if none is specified
 if(NOT CMAKE_BUILD_TYPE)
@@ -25,14 +25,8 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_CXX_FLAGS_DEBUG "/Zi /Od /W3")
 endif()
 
-if(CMAKE_CUDA_COMPILER)
-    set(CMAKE_CUDA_FLAGS_RELEASE "-O3")
-    set(CMAKE_CUDA_FLAGS_DEBUG "-G -lineinfo")
-endif()
-
 # Apply flags based on the build type
 set(CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}})
-set(CMAKE_CUDA_FLAGS ${CMAKE_CUDA_FLAGS_${CMAKE_BUILD_TYPE}})
 
 # Add include directory
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -122,8 +116,8 @@ if(TENSORRT_FOUND)
     message(STATUS "TensorRT libraries linked to executables")
 endif()
 
-target_link_libraries(run_nn_inference PRIVATE cudart)
-target_link_libraries(main PRIVATE cudart)
+target_link_libraries(run_nn_inference PRIVATE CUDA::cudart)
+target_link_libraries(main PRIVATE CUDA::cudart)
 
 # Specify output directory for the executable
 set_target_properties(main PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})

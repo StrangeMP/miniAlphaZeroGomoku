@@ -35,7 +35,7 @@ void ConsoleUI::print_board(const Utils::Board &board) {
         std::print("{:2}\n", i + 1);
     }
 
-    std::print("    ");
+    std::print("     ");
     for (int i = 0; i < Config::BOARD_SIZE; i++) {
         std::print("{:2} ", static_cast<char>('A' + i));
     }
@@ -203,7 +203,6 @@ void ConsoleUI::show_game_start_instructions() {
     std::println("\n=== Game Start ===");
     std::println("Instructions:");
     std::println("- Place stone: Enter coordinates (e.g., H8)");
-    std::println("- Pass: Enter 'pass'");
     std::println("- Undo: Enter 'undo'");
     std::println("- Quit: Enter 'quit'\n");
 }
@@ -213,22 +212,14 @@ void ConsoleUI::show_ai_thinking() {
 }
 
 void ConsoleUI::show_ai_move(int move_idx, long long time_ms) {
-    if (move_idx == Config::BOARD_SQUARES) {
-        add_message("AI chose to pass");
-    } else {
-        int r = move_idx / Config::BOARD_SIZE;
-        int c = move_idx % Config::BOARD_SIZE;
-        char col = 'A' + c;
-        add_message(std::format("AI placed stone: {}{} | Time: {}ms", col, r + 1, time_ms));
-    }
+    int r = move_idx / Config::BOARD_SIZE;
+    int c = move_idx % Config::BOARD_SIZE;
+    char col = 'A' + c;
+    add_message(std::format("AI placed stone: {}{} | Time: {}ms", col, r + 1, time_ms));
 }
 
 void ConsoleUI::show_player_move(const std::string& input) {
-    if (input == "pass") {
-        add_message("You chose to pass");
-    } else {
-        add_message(std::format("You placed stone: {}", input));
-    }
+    add_message(std::format("You placed stone: {}", input));
 }
 
 void ConsoleUI::show_winner(Utils::STONE_COLOR winner) {
@@ -304,7 +295,7 @@ CoordinateResult ConsoleUI::parse_coordinate(const std::string &input) {
 
 std::string ConsoleUI::index_to_coordinate(int index) {
     if (index < 0 || index >= Config::BOARD_SQUARES) {
-        return "PASS";
+        return "INVALID";
     }
     int r = index / Config::BOARD_SIZE;
     int c = index % Config::BOARD_SIZE;
