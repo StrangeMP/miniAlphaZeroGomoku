@@ -1,6 +1,7 @@
 #include "network.hpp"
 #include "config.hpp"
 #include "dispatcher.hpp"
+#include "mcts_profiler.hpp"
 #include "forbid.hpp"
 #include <NvInfer.h>
 #include <cstddef>
@@ -301,25 +302,34 @@ struct TensorRTRunner::Impl {
     const size_t pol_bytes = static_cast<size_t>(batch_size) * sizeof(Network::PolicyOut_T);
     const size_t val_bytes = static_cast<size_t>(batch_size) * sizeof(Network::ValueOut_T);
 
-    check_cuda(cudaMemcpyAsync(d_binary, h_binary, bin_bytes, cudaMemcpyHostToDevice, stream),
-               "cudaMemcpyAsync(H2D binary)");
-    check_cuda(cudaMemcpyAsync(d_global, h_global, glob_bytes, cudaMemcpyHostToDevice, stream),
-               "cudaMemcpyAsync(H2D global)");
+    {
+      MCTS_NVTX_SCOPE("CUDA H2D copies");
+      check_cuda(cudaMemcpyAsync(d_binary, h_binary, bin_bytes, cudaMemcpyHostToDevice, stream),
+                 "cudaMemcpyAsync(H2D binary)");
+      check_cuda(cudaMemcpyAsync(d_global, h_global, glob_bytes, cudaMemcpyHostToDevice, stream),
+                 "cudaMemcpyAsync(H2D global)");
+    }
 
     if (batch_size != last_batch_size) {
       set_shapes(batch_size);
     }
 
-    if (!context->enqueueV3(stream)) {
-      throw std::runtime_error("TensorRT enqueueV3 failed for batch_size=" + std::to_string(batch_size));
+    {
+      MCTS_NVTX_SCOPE("TensorRT enqueueV3");
+      if (!context->enqueueV3(stream)) {
+        throw std::runtime_error("TensorRT enqueueV3 failed for batch_size=" + std::to_string(batch_size));
+      }
     }
 
-    check_cuda(cudaMemcpyAsync(h_policy, d_policy, pol_bytes, cudaMemcpyDeviceToHost, stream),
-               "cudaMemcpyAsync(D2H policy)");
-    check_cuda(cudaMemcpyAsync(h_value, d_value, val_bytes, cudaMemcpyDeviceToHost, stream),
-               "cudaMemcpyAsync(D2H value)");
+    {
+      MCTS_NVTX_SCOPE("CUDA D2H copies and synchronize");
+      check_cuda(cudaMemcpyAsync(h_policy, d_policy, pol_bytes, cudaMemcpyDeviceToHost, stream),
+                 "cudaMemcpyAsync(D2H policy)");
+      check_cuda(cudaMemcpyAsync(h_value, d_value, val_bytes, cudaMemcpyDeviceToHost, stream),
+                 "cudaMemcpyAsync(D2H value)");
 
-    check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+      check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+    }
   }
 };
 
@@ -333,7 +343,16 @@ const Network::ValueOut_T *TensorRTRunner::value_output_buffer() const noexcept 
 void TensorRTRunner::execute(int batch_size) { impl_->execute(batch_size); }
 
 Network::ResultPtr Network::evaluate(const Utils::Board &board, Utils::STONE_COLOR player) {
-  auto [binary_input, global_input] = prepareInput(board, player);
+#if defined(MCTS_ENABLE_PROFILE) || defined(MCTS_ENABLE_NVTX)
+  auto input = [&] {
+    MCTS_NVTX_SCOPE("Network input encoding");
+    MCTS_PROFILE_SCOPE(encoding_ns);
+    return prepareInput(board, player);
+  }();
+#else
+  auto input = prepareInput(board, player);
+#endif
+  auto &[binary_input, global_input] = input;
   auto future = InferenceDispatcher::getInstance().collect(binary_input, global_input);
   return future.get();
 }
@@ -358,8 +377,8 @@ Network::InputUnit_T Network::prepareInput(const Matrix<Utils::STONE_COLOR, BOAR
   global[5] = player == Utils::BLACK ? -1.0f : 1.0f;
 
   ForbidChecker f(board);
-  for (size_t r = 0; r < BOARD_SIZE; ++r) {
-    for (size_t c = 0; c < BOARD_SIZE; ++c) {
+  for (int r = 0; r < BOARD_SIZE; ++r) {
+    for (int c = 0; c < BOARD_SIZE; ++c) {
       const auto stone = board[r][c];
       if (stone == player) {
         binary[1][r][c] = 1.0f;

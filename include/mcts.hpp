@@ -15,9 +15,11 @@
 namespace MCTS {
 // Multithreaded MCTS Agent with worker thread pool
 class MCTSAgent : public Agent {
+  struct NodeStats;
   struct Node;
   friend struct MCTSNodeWrapper;
 
+  std::unique_ptr<NodeStats> root_stats;
   std::unique_ptr<Node> root_ptr;
   Utils::Board root_board;
   std::vector<std::unique_ptr<std::thread>> worker_threads;

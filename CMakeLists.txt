@@ -7,6 +7,9 @@ project(miniAlphaZeroGomoku LANGUAGES CXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(CUDAToolkit REQUIRED)
 
+option(MCTS_ENABLE_PROFILE "Enable in-code MCTS profiling counters and timers" OFF)
+option(MCTS_ENABLE_NVTX "Enable NVTX ranges and CUDA profiler API capture" OFF)
+
 # Set C++ and CUDA standards
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,10 +26,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_CXX_FLAGS_RELEASE "/O2 /W3")
     set(CMAKE_CXX_FLAGS_DEBUG "/Zi /Od /W3")
+    set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Zi /W3")
+    set(CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO "/DEBUG")
 endif()
-
-# Apply flags based on the build type
-set(CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}})
 
 # Add include directory
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -69,57 +71,61 @@ else()
     set(TENSORRT_FOUND FALSE)
 endif()
 
-# Automatically find all source files in the src directory
-file(GLOB_RECURSE MAIN_SOURCES CONFIGURE_DEPENDS
-    "src/main.cpp"
-    "src/network.cpp"
-    "src/dispatcher.cpp"
-    "src/forbid.cpp"
-    "src/mcts.cpp"
-    "ConsoleUI.cpp"
-    "GameManager.cpp"
-    "GameSettings.cpp"
-    "ThinkingTimer.cpp"
+# Add the main executable
+add_executable(main
+    src/main.cpp
+    src/network.cpp
+    src/dispatcher.cpp
+    src/forbid.cpp
+    src/mcts.cpp
+    src/ConsoleUI.cpp
+    src/GameManager.cpp
+    src/GameSettings.cpp
 )
 
-# Add the main executable
-add_executable(main ${MAIN_SOURCES})
+add_executable(profile_mcts
+    src/profile_mcts.cpp
+    src/network.cpp
+    src/dispatcher.cpp
+    src/forbid.cpp
+    src/mcts.cpp
+    src/GameSettings.cpp
+)
 
 # Add compile definitions for Debug and Release after defining the targets
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_definitions(main PRIVATE DEBUG)
-elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
-    target_compile_definitions(main PRIVATE NDEBUG)
-endif()
-
-# Add run_nn_inference executable
-add_executable(run_nn_inference src/run_nn_inference.cpp src/network.cpp src/dispatcher.cpp src/forbid.cpp)
-
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_definitions(run_nn_inference PRIVATE DEBUG)
-elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
-    target_compile_definitions(run_nn_inference PRIVATE NDEBUG)
-endif()
+foreach(target main profile_mcts)
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        target_compile_definitions(${target} PRIVATE DEBUG)
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Release")
+        target_compile_definitions(${target} PRIVATE NDEBUG)
+    endif()
+    if(MCTS_ENABLE_PROFILE)
+        target_compile_definitions(${target} PRIVATE MCTS_ENABLE_PROFILE)
+    endif()
+    if(MCTS_ENABLE_NVTX)
+        target_compile_definitions(${target} PRIVATE MCTS_ENABLE_NVTX)
+    endif()
+endforeach()
 
 # Find and link threading library
 find_package(Threads REQUIRED)
 # Link libraries
 target_link_libraries(main PRIVATE Threads::Threads)
-target_link_libraries(run_nn_inference PRIVATE Threads::Threads)
+target_link_libraries(profile_mcts PRIVATE Threads::Threads)
 
 # Link TensorRT libraries if found
 if(TENSORRT_FOUND)
     target_link_libraries(main PRIVATE ${TENSORRT_LIBRARIES})
-    target_link_libraries(run_nn_inference PRIVATE ${TENSORRT_LIBRARIES})
+    target_link_libraries(profile_mcts PRIVATE ${TENSORRT_LIBRARIES})
     target_compile_definitions(main PRIVATE TENSORRT_ENABLED)
-    target_compile_definitions(run_nn_inference PRIVATE TENSORRT_ENABLED)
-    message(STATUS "TensorRT libraries linked to executables")
+    target_compile_definitions(profile_mcts PRIVATE TENSORRT_ENABLED)
+    message(STATUS "TensorRT libraries linked to executable")
 endif()
 
-target_link_libraries(run_nn_inference PRIVATE CUDA::cudart)
 target_link_libraries(main PRIVATE CUDA::cudart)
+target_link_libraries(profile_mcts PRIVATE CUDA::cudart)
 
 # Specify output directory for the executable
 set_target_properties(main PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-set_target_properties(run_nn_inference PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+set_target_properties(profile_mcts PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 

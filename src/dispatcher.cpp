@@ -1,5 +1,6 @@
 #include "dispatcher.hpp"
 #include "config.hpp"
+#include "mcts_profiler.hpp"
 #include <chrono>
 #include <stdexcept>
 #include <utility>
@@ -95,6 +96,7 @@ void InferenceDispatcher::fail_requests(std::deque<PendingRequest> &requests,
 }
 
 void InferenceDispatcher::workerLoop() {
+  MCTS_PROFILE_BATCH_WORKER_SCOPE();
   const auto timeout = std::chrono::milliseconds(Config::BATCH_TIMEOUT_MS);
   std::vector<PendingRequest> batch;
   batch.reserve(Config::MAX_BATCH_SIZE);
@@ -147,6 +149,7 @@ void InferenceDispatcher::workerLoop() {
 
     try {
       const int batch_size = static_cast<int>(batch.size());
+      MCTS_PROFILE_BATCH_RECORD(batch_size);
       auto *h_bin = runner_->binary_input_buffer();
       auto *h_glob = runner_->global_input_buffer();
       for (int i = 0; i < batch_size; ++i) {
