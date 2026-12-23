@@ -1,13 +1,9 @@
 #include "GameManager.hpp"
-#include "dispatcher.hpp"
 #include <cstdio>
 #include <exception>
 
 int main() {
   try {
-    auto &dispatcher = InferenceDispatcher::getInstance();
-    dispatcher.start();
-
     GameManager game;
     game.run();
     return 0;

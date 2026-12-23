@@ -1,23 +1,27 @@
 #include "mcts.hpp"
+#include "config.hpp"
 #include "forbid.hpp"
 #include "mcts_profiler.hpp"
+#include "network.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace MCTS {
-struct MCTSAgent::NodeStats {
-  enum class EXPANSION : uint32_t {
-    UNEXPANDED = 0,
-    EXPANDING = 1,
-    EXPANDED = 2,
-    END_NODE = 3
-  };
+
+struct NodeStats {
+  enum class EXPANSION : uint32_t { UNEXPANDED = 0, EXPANDING = 1, EXPANDED = 2, END_NODE = 3 };
   struct BackupFactors {
     uint32_t collisions = 0;
     EXPANSION expansion : 2;
@@ -52,7 +56,7 @@ struct MCTSAgent::NodeStats {
     do {
       new_metrics = {old_metrics.visit_count + 1U, old_metrics.value_sum + 1.0f};
     } while (!metrics.compare_exchange_weak(old_metrics, new_metrics, std::memory_order::relaxed,
-                                             std::memory_order::relaxed) &&
+                                            std::memory_order::relaxed) &&
              MCTS_PROFILE_CAS_RETRY(metrics_cas_retries));
     MCTS_PROFILE_INCREMENT(metrics_cas_updates);
   }
@@ -83,16 +87,12 @@ struct MCTSAgent::NodeStats {
   }
 };
 
-struct MCTSNodeWrapper {
-  using Node = MCTSAgent::Node;
-  using Stats = MCTSAgent::NodeStats;
-};
-struct MCTSAgent::Node {
+struct Node {
   using EXPANSION = NodeStats::EXPANSION;
   using BackupFactors = NodeStats::BackupFactors;
   using Metrics = NodeStats::Metrics;
 
-  static constexpr float C_PUCT = 1.0f;
+  static constexpr float C_PUCT = Config::C_PUCT;
   static constexpr float VIRTUAL_LOSS_VALUE = 1.0f;
   Node *parent;
   Utils::STONE_COLOR current_color;
@@ -101,7 +101,7 @@ struct MCTSAgent::Node {
   int prior_action_idx;
 
   NodeStats *stats;
-  Network::ResultPtr network_result; // Contains both policy and value from network
+  Network::ResultType network_result; // Contains both policy and value from network
 
   bool is_end_node_ = false;
   std::array<bool, Config::BOARD_SQUARES> legal_moves;
@@ -150,8 +150,7 @@ struct MCTSAgent::Node {
       MCTS_NVTX_SCOPE("MCTS child construction");
       auto &slot = arr[idx];
       SlotState ss = Empty;
-      if (slot.flag.compare_exchange_strong(ss, Constructing, std::memory_order::relaxed,
-                                            std::memory_order::acquire)) {
+      if (slot.flag.compare_exchange_strong(ss, Constructing, std::memory_order::relaxed, std::memory_order::acquire)) {
         slot.item = std::make_unique<Node>(&slot.stats, parent_, prior, turn, action_idx);
         MCTS_PROFILE_INCREMENT(nodes_allocated);
         slot.item->initialize(current_board);
@@ -175,8 +174,7 @@ struct MCTSAgent::Node {
           if (slot.collision_registrations.compare_exchange_weak(
                   registrations, registrations + 1U, std::memory_order::relaxed, std::memory_order::relaxed)) {
             slot.stats.record_construction_collision();
-            const auto remaining =
-                slot.collision_registrations.fetch_sub(1U, std::memory_order::release) - 1U;
+            const auto remaining = slot.collision_registrations.fetch_sub(1U, std::memory_order::release) - 1U;
             if ((remaining & ACTIVE_MASK) == 0)
               slot.collision_registrations.notify_all();
             return nullptr;
@@ -197,9 +195,7 @@ struct MCTSAgent::Node {
   float end_node_value = 0.0f; // Only used for terminal nodes (game ended)
 
 public:
-  // Constructor
   Node(NodeStats *stats_, Node *parent_, float prior, Utils::STONE_COLOR turn, int action_idx);
-
   void initialize(const Utils::Board &board);
 
   // Helper methods to access policy and value
@@ -210,7 +206,8 @@ public:
   bool is_end_node() const;
 
   // Node expansion and evaluation
-  void evaluate_with_network(const Utils::Board &board);
+  void submit_eval_request(const Utils::Board &board);
+  void evaluate_sync(const Utils::Board &board);
 
   // MCTS operations
   float score() const;
@@ -220,22 +217,58 @@ private:
   // Game state checking
   std::pair<bool, float> check_ended(const Utils::Board &board) const;
 };
-} // namespace MCTS
-namespace {
-using namespace MCTS;
-using Node = MCTSNodeWrapper::Node;
-} // namespace
 
-namespace {
+struct MCTSAgent::Impl {
+  enum class WorkState { Paused, Running, Stopped };
+
+  std::unique_ptr<NodeStats> root_stats;
+  std::unique_ptr<Node> root_ptr;
+  Utils::Board root_board;
+  std::atomic<int> simulations_completed{0};
+  int target_simulations;
+  std::atomic<WorkState> work_state = WorkState::Paused;
+  std::array<std::thread, Config::THREAD_COUNT> worker_threads;
+
+  Impl(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, int num_threads, int target_simulations);
+  ~Impl();
+
+  // Root node access
+  Node &root_node();
+  const Node &root_node() const;
+
+  // Agent interface implementations
+  const Utils::Board &last_move_board() const;
+  void apply_move(int move_idx);
+  void generate_next_move();
+  int next_move_idx() const;
+  float get_win_rate() const;
+  Utils::STONE_COLOR get_current_player() const;
+
+  // MCTS operations
+  void run_mcts();
+  void worker_loop();
+  void run_single_simulation(Utils::Board &thread_board);
+  int last_move_idx() const;
+};
+
 using enum Node::EXPANSION;
-}
 
-// Node constructor implementation
+// Node implementations
+
 Node::Node(NodeStats *stats_, Node *parent_, float prior, Utils::STONE_COLOR turn, int action_idx)
     : parent(parent_), current_color(turn), opponent_color(turn == Utils::BLACK ? Utils::WHITE : Utils::BLACK),
       prior_p(prior), prior_action_idx(action_idx), stats(stats_) {
   is_end_node_ = false;
   end_node_value = 0.0f;
+}
+
+Node *global_dummy_node(Utils::STONE_COLOR color) {
+  static std::mutex dummy_mutex;
+  static Node dummy_node(nullptr, nullptr, 0.0f, Utils::BLACK, -1);
+  std::lock_guard lock(dummy_mutex);
+  dummy_node.current_color = color;
+  dummy_node.opponent_color = (color == Utils::BLACK ? Utils::WHITE : Utils::BLACK);
+  return &dummy_node;
 }
 
 void Node::initialize(const Utils::Board &board) {
@@ -291,7 +324,7 @@ bool Node::is_end_node() const { return is_end_node_; }
 const Network::PolicyOut_T &Node::policy() const {
   // policy() is only called by select_child() on a non-end node that has been evaluated, so network_result must be
   // valid
-  return network_result->first;
+  return network_result.first;
 }
 
 float Node::value() const {
@@ -299,32 +332,12 @@ float Node::value() const {
     return end_node_value;
   }
   // value() is only called by backup_from() on a evaluated node, so network_result must be valid
-  return network_result->second;
+  return network_result.second;
 }
 
-// Evaluate this node with network (MUST be called after successfully claiming)
-void Node::evaluate_with_network(const Utils::Board &board) {
-  MCTS_NVTX_SCOPE("MCTS network evaluation");
-  if (is_end_node())
-    return; // End nodes don't need network evaluation
-
-  // Move the network result directly (no copying!)
-  {
-    MCTS_PROFILE_SCOPE(eval_wait_ns);
-    network_result = Network::evaluate(board, current_color);
-  }
-
-  auto bfs = stats->backup_factors.load(std::memory_order::relaxed);
-  while (true) {
-    assert(bfs.expansion == EXPANSION::EXPANDING);
-    BackupFactors expanded{bfs.collisions, EXPANSION::EXPANDED};
-    if (stats->backup_factors.compare_exchange_weak(bfs, expanded, std::memory_order::acq_rel,
-                                                    std::memory_order::relaxed)) {
-      MCTS_PROFILE_INCREMENT(backup_factors_cas_updates);
-      break;
-    }
-    MCTS_PROFILE_INCREMENT(backup_factors_cas_retries);
-  }
+void Node::submit_eval_request(const Utils::Board &board) {
+  // Submit the evaluation request to the network
+  Network::InferEngine::getInstance().submitAsync(this, board, this->current_color);
 }
 
 float Node::score() const {
@@ -365,148 +378,6 @@ std::pair<int, Node *> Node::select_child() const {
   }
 
   return {best_action_idx, best_child};
-}
-
-namespace {
-void apply_virtual_loss(Node *node) {
-  using Metrics = Node::Metrics;
-  Metrics old_metrics = node->stats->metrics.load(std::memory_order::relaxed);
-  Metrics new_metrics;
-  do {
-    new_metrics = {old_metrics.visit_count + 1U, old_metrics.value_sum + Node::VIRTUAL_LOSS_VALUE};
-  } while (!node->stats->metrics.compare_exchange_weak(old_metrics, new_metrics, //
-                                                std::memory_order::relaxed, std::memory_order::relaxed) &&
-           MCTS_PROFILE_CAS_RETRY(metrics_cas_retries));
-  MCTS_PROFILE_INCREMENT(metrics_cas_updates);
-}
-
-template <bool from_end_node> void backup_from(Node *node) {
-  MCTS_PROFILE_SCOPE(backup_ns);
-  MCTS_NVTX_SCOPE("MCTS backup");
-  Node *current = node;
-  auto backup_value = node->value();
-  auto collisions =
-      from_end_node ? node->stats->take_collisions()
-                    : node->stats->backup_factors.load(std::memory_order::relaxed).collisions;
-  // Replace this evaluation's virtual loss and remove losses from colliding paths.
-  float virtual_loss_count = static_cast<float>(collisions) + 1.0f;
-  float delta_value[2] = {
-      backup_value - Node::VIRTUAL_LOSS_VALUE * virtual_loss_count, // perspective of this node
-      -backup_value - Node::VIRTUAL_LOSS_VALUE * virtual_loss_count // perspective of parent node
-  };
-  uint32_t collision_visits = collisions;
-
-  for (int i = 0; current != nullptr; i = (i + 1) % 2, current = current->parent) {
-    auto old_metrics = current->stats->metrics.load(std::memory_order::relaxed);
-    Node::Metrics new_metrics;
-    do {
-      new_metrics = {old_metrics.visit_count - collision_visits, old_metrics.value_sum + delta_value[i]};
-    } while (!current->stats->metrics.compare_exchange_weak(old_metrics, new_metrics, //
-                                                     std::memory_order::relaxed, std::memory_order::relaxed) &&
-             MCTS_PROFILE_CAS_RETRY(metrics_cas_retries));
-    MCTS_PROFILE_INCREMENT(metrics_cas_updates);
-  }
-}
-
-void backup_after_evaluation(Node *node) { backup_from<false>(node); }
-void backup_from_end_node(Node *node) { backup_from<true>(node); }
-
-Node::EXPANSION acquire_for_expansion(Node *node) {
-  if (node->is_end_node()) {
-    return END_NODE;
-  }
-  using BF = Node::BackupFactors;
-  BF old_bfs =
-      node->stats->backup_factors.load(std::memory_order::acquire); // See below for reasoning about acquire semantics
-  while (true) {
-    switch (old_bfs.expansion) {
-      case UNEXPANDED: {
-        BF new_bfs{old_bfs.collisions, EXPANDING};
-        if (node->stats->backup_factors.compare_exchange_strong(
-                old_bfs, new_bfs,
-                // If successful, synchronization is deferred to evaluate_with_network()'s release store.
-                // If failed, it is possible that another thread finished evaluation and released the network result
-                // while this CAS was in progress. In that case, the acquire semantics here will synchronize with the
-                // release store in evaluate_with_network(), ensuring that the thread sees the network result.
-                std::memory_order::relaxed, std::memory_order::acquire)) {
-          MCTS_PROFILE_INCREMENT(backup_factors_cas_updates);
-          return UNEXPANDED;
-        }
-        MCTS_PROFILE_INCREMENT(backup_factors_cas_retries);
-        break;
-      }
-      case EXPANDING: {
-        BF new_bfs{old_bfs.collisions + 1U, EXPANDING};
-        if (node->stats->backup_factors.compare_exchange_strong(
-                old_bfs, new_bfs,
-                // If successful, this thread is leaving the current leaf, because it applies virtual loss with relaxed
-                // semantics, it must release all previous writes to make its updates to ancestor nodes along the path
-                // visible to other threads. Reasoning for using acquire for failed CAS is the same as above.
-                std::memory_order::release, std::memory_order::acquire)) {
-          MCTS_PROFILE_INCREMENT(backup_factors_cas_updates);
-          return EXPANDING;
-        }
-        MCTS_PROFILE_INCREMENT(backup_factors_cas_retries);
-        break;
-      }
-      default:
-        return old_bfs.expansion;
-    }
-  }
-}
-
-bool try_simulate(Node *node, Utils::Board &thread_board) {
-  MCTS_PROFILE_SCOPE(try_simulate_total_ns);
-  MCTS_NVTX_SCOPE("MCTS try_simulate");
-  while (true) {
-    apply_virtual_loss(node);
-    switch (acquire_for_expansion(node)) {
-      case UNEXPANDED:
-        node->evaluate_with_network(thread_board);
-        backup_after_evaluation(node);
-        return true;
-      case EXPANDING:
-        MCTS_PROFILE_INCREMENT(collisions);
-        return false;
-      case EXPANDED: {
-        MCTS_PROFILE_INCREMENT(total_descents);
-        auto [best_action_idx, next_node] = node->select_child();
-        if (best_action_idx < 0) [[unlikely]] {
-          throw std::logic_error("Expanded MCTS node has no legal moves");
-        }
-        auto [r, c] = Utils::index_to_coordinate(best_action_idx);
-        thread_board[r][c] = node->current_color;
-        if (next_node == nullptr) {
-          auto child_ptr = node->children.get(best_action_idx);
-          if (child_ptr == nullptr) {
-            child_ptr = node->children.try_construct_at(best_action_idx, node, node->policy()[best_action_idx],
-                                                        node->opponent_color, best_action_idx, thread_board);
-          }
-          if (child_ptr == nullptr)
-            return false;
-          next_node = child_ptr;
-        }
-        node = next_node;
-        break;
-      }
-      case END_NODE:
-        MCTS_PROFILE_INCREMENT(end_node_hits);
-        backup_from_end_node(node);
-        return true;
-    }
-  }
-}
-
-} // namespace
-
-void MCTSAgent::run_single_simulation(Utils::Board &thread_board) {
-  Node *node = &root_node();
-  while (true) {
-    thread_board = root_board;
-    if (try_simulate(node, thread_board)) {
-      return;
-    }
-  }
 }
 
 // Private method: check if game has ended
@@ -570,41 +441,194 @@ std::pair<bool, float> Node::check_ended(const Utils::Board &board) const {
   return {false, {}};
 }
 
-// MCTSAgent implementations
+namespace {
+void apply_virtual_loss(Node *node) {
+  using Metrics = Node::Metrics;
+  Metrics old_metrics = node->stats->metrics.load(std::memory_order::relaxed);
+  Metrics new_metrics;
+  do {
+    new_metrics = {old_metrics.visit_count + 1U, old_metrics.value_sum + Node::VIRTUAL_LOSS_VALUE};
+  } while (!node->stats->metrics.compare_exchange_weak(old_metrics, new_metrics, //
+                                                       std::memory_order::relaxed, std::memory_order::relaxed) &&
+           MCTS_PROFILE_CAS_RETRY(metrics_cas_retries));
+  MCTS_PROFILE_INCREMENT(metrics_cas_updates);
+}
 
-MCTSAgent::MCTSAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, const GameSettings &settings)
+template <bool from_end_node> void backup_from(Node *node) {
+  MCTS_PROFILE_SCOPE(backup_ns);
+  MCTS_NVTX_SCOPE("MCTS backup");
+  Node *current = node;
+  auto backup_value = node->value();
+  auto collisions = from_end_node ? node->stats->take_collisions()
+                                  : node->stats->backup_factors.load(std::memory_order::relaxed).collisions;
+  // Replace this evaluation's virtual loss and remove losses from colliding paths.
+  float virtual_loss_count = static_cast<float>(collisions) + 1.0f;
+  float delta_value[2] = {
+      backup_value - Node::VIRTUAL_LOSS_VALUE * virtual_loss_count, // perspective of this node
+      -backup_value - Node::VIRTUAL_LOSS_VALUE * virtual_loss_count // perspective of parent node
+  };
+  uint32_t collision_visits = collisions;
+
+  for (int i = 0; current != nullptr; i = (i + 1) % 2, current = current->parent) {
+    auto old_metrics = current->stats->metrics.load(std::memory_order::relaxed);
+    Node::Metrics new_metrics;
+    do {
+      new_metrics = {old_metrics.visit_count - collision_visits, old_metrics.value_sum + delta_value[i]};
+    } while (!current->stats->metrics.compare_exchange_weak(old_metrics, new_metrics, //
+                                                            std::memory_order::relaxed, std::memory_order::relaxed) &&
+             MCTS_PROFILE_CAS_RETRY(metrics_cas_retries));
+    MCTS_PROFILE_INCREMENT(metrics_cas_updates);
+  }
+}
+} // namespace
+
+void NodePostEvalCallback(Node *node, const Network::PolicyOut_T &policy, const Network::ValueOut_T value) {
+  using EXPANSION = Node::EXPANSION;
+  using BF = Node::BackupFactors;
+  node->network_result = {policy, value};
+  auto bfs = node->stats->backup_factors.load(std::memory_order::relaxed);
+  while (true) {
+    assert(bfs.expansion == EXPANSION::EXPANDING);
+    BF expanded{bfs.collisions, EXPANSION::EXPANDED};
+    if (node->stats->backup_factors.compare_exchange_weak(bfs, expanded, std::memory_order::acq_rel,
+                                                          std::memory_order::relaxed)) {
+      MCTS_PROFILE_INCREMENT(backup_factors_cas_updates);
+      break;
+    }
+    MCTS_PROFILE_INCREMENT(backup_factors_cas_retries);
+  }
+
+  backup_from<false>(node);
+}
+
+namespace {
+void backup_from_end_node(Node *node) { backup_from<true>(node); }
+
+Node::EXPANSION acquire_for_expansion(Node *node) {
+  if (node->is_end_node()) {
+    return END_NODE;
+  }
+  using BF = Node::BackupFactors;
+  BF old_bfs =
+      node->stats->backup_factors.load(std::memory_order::acquire); // See below for reasoning about acquire semantics
+  while (true) {
+    switch (old_bfs.expansion) {
+      case UNEXPANDED: {
+        BF new_bfs{old_bfs.collisions, EXPANDING};
+        if (node->stats->backup_factors.compare_exchange_strong(
+                old_bfs, new_bfs,
+                // If successful, synchronization is deferred to evaluate_with_network()'s release store.
+                // If failed, it is possible that another thread finished evaluation and released the network result
+                // while this CAS was in progress. In that case, the acquire semantics here will synchronize with the
+                // release store in evaluate_with_network(), ensuring that the thread sees the network result.
+                std::memory_order::relaxed, std::memory_order::acquire)) {
+          MCTS_PROFILE_INCREMENT(backup_factors_cas_updates);
+          return UNEXPANDED;
+        }
+        MCTS_PROFILE_INCREMENT(backup_factors_cas_retries);
+        break;
+      }
+      case EXPANDING: {
+        BF new_bfs{old_bfs.collisions + 1U, EXPANDING};
+        if (node->stats->backup_factors.compare_exchange_strong(
+                old_bfs, new_bfs,
+                // If successful, this thread is leaving the current leaf, because it applies virtual loss with relaxed
+                // semantics, it must release all previous writes to make its updates to ancestor nodes along the path
+                // visible to other threads. Reasoning for using acquire for failed CAS is the same as above.
+                std::memory_order::release, std::memory_order::acquire)) {
+          MCTS_PROFILE_INCREMENT(backup_factors_cas_updates);
+          return EXPANDING;
+        }
+        MCTS_PROFILE_INCREMENT(backup_factors_cas_retries);
+        break;
+      }
+      default:
+        return old_bfs.expansion;
+    }
+  }
+}
+
+bool try_simulate(Node *node, Utils::Board &thread_board) {
+  MCTS_PROFILE_SCOPE(try_simulate_total_ns);
+  MCTS_NVTX_SCOPE("MCTS try_simulate");
+  while (true) {
+    apply_virtual_loss(node);
+    switch (acquire_for_expansion(node)) {
+      case UNEXPANDED:
+        node->submit_eval_request(thread_board);
+        return true;
+      case EXPANDING:
+        MCTS_PROFILE_INCREMENT(collisions);
+        return false;
+      case EXPANDED: {
+        MCTS_PROFILE_INCREMENT(total_descents);
+        auto [best_action_idx, next_node] = node->select_child();
+        if (best_action_idx < 0) [[unlikely]] {
+          throw std::logic_error("Expanded MCTS node has no legal moves");
+        }
+        auto [r, c] = Utils::index_to_coordinate(best_action_idx);
+        thread_board[r][c] = node->current_color;
+        if (next_node == nullptr) {
+          auto child_ptr = node->children.get(best_action_idx);
+          if (child_ptr == nullptr) {
+            child_ptr = node->children.try_construct_at(best_action_idx, node, node->policy()[best_action_idx],
+                                                        node->opponent_color, best_action_idx, thread_board);
+          }
+          if (child_ptr == nullptr)
+            return false;
+          next_node = child_ptr;
+        }
+        node = next_node;
+        break;
+      }
+      case END_NODE:
+        MCTS_PROFILE_INCREMENT(end_node_hits);
+        backup_from_end_node(node);
+        return true;
+    }
+  }
+}
+
+} // namespace
+
+// MCTSAgent::Impl implementations
+
+MCTSAgent::Impl::Impl(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, int num_threads,
+                      int target_simulations)
     : root_stats(std::make_unique<NodeStats>()),
       root_ptr(std::make_unique<Node>(root_stats.get(), nullptr, 1.0f, player_color, -1)), root_board(initial_board),
-      num_threads(settings.getInt("Thread count")), target_simulations(settings.getInt("MCTS simulations per move")) {
+      target_simulations(target_simulations), work_state(WorkState::Paused) {
   // Root node should be evaluated immediately (no race condition for root)
   auto &root = root_node();
   root.initialize(root_board);
   if (!root.is_end_node()) {
     root.stats->backup_factors.store({0, EXPANDING});
-    root.evaluate_with_network(root_board);
+    root.evaluate_sync(root_board);
+  }
+  for (auto &thread : worker_threads) {
+    thread = std::thread(&MCTSAgent::Impl::worker_loop, this);
   }
 }
 
-MCTSAgent::~MCTSAgent() {
-  stop_search.store(true, std::memory_order::release);
+MCTSAgent::Impl::~Impl() {
+  work_state.store(WorkState::Stopped, std::memory_order::relaxed);
+  work_state.notify_all();
   for (auto &thread : worker_threads) {
-    if (thread && thread->joinable()) {
-      thread->join();
+    if (thread.joinable()) {
+      thread.join();
     }
   }
 }
 
-// Root node access
-Node &MCTSAgent::root_node() { return *root_ptr; }
+Node &MCTSAgent::Impl::root_node() { return *root_ptr; }
 
-const Node &MCTSAgent::root_node() const { return *root_ptr; }
+const Node &MCTSAgent::Impl::root_node() const { return *root_ptr; }
 
-// Agent interface methods
-const Utils::Board &MCTSAgent::last_move_board() const { return root_board; }
+const Utils::Board &MCTSAgent::Impl::last_move_board() const { return root_board; }
 
-Utils::STONE_COLOR MCTSAgent::get_current_player() const { return root_node().current_color; }
+Utils::STONE_COLOR MCTSAgent::Impl::get_current_player() const { return root_node().current_color; }
 
-float MCTSAgent::get_win_rate() const {
+float MCTSAgent::Impl::get_win_rate() const {
   auto &root = root_node();
   if (root.is_end_node()) {
     return std::clamp((root.value() + 1.0f) / 2.0f, 0.0f, 1.0f);
@@ -616,56 +640,56 @@ float MCTSAgent::get_win_rate() const {
   return std::clamp((value_sum / visit_count + 1.0f) / 2.0f, 0.0f, 1.0f);
 }
 
-void MCTSAgent::generate_next_move() { run_mcts(); }
+void MCTSAgent::Impl::generate_next_move() { run_mcts(); }
 
-void MCTSAgent::worker_loop() {
-  MCTS_PROFILE_WORKER_SCOPE();
-  Utils::Board thread_board = root_board;
-  while (!stop_search.load(std::memory_order::acquire)) {
-    int simulations = simulations_started.load(std::memory_order::relaxed);
-    while (simulations < target_simulations &&
-           !simulations_started.compare_exchange_weak(simulations, simulations + 1, std::memory_order::relaxed,
-                                                      std::memory_order::relaxed)) {
+void MCTSAgent::Impl::run_single_simulation(Utils::Board &thread_board) {
+  Node *node = &root_node();
+  while (true) {
+    thread_board = root_board;
+    if (try_simulate(node, thread_board)) {
+      return;
     }
-    if (simulations >= target_simulations) {
-      break;
-    }
-
-    run_single_simulation(thread_board);
-    simulations_completed.fetch_add(1, std::memory_order::release);
-    MCTS_PROFILE_INCREMENT(simulations);
   }
 }
 
-void MCTSAgent::run_mcts() {
+void MCTSAgent::Impl::worker_loop() {
+  MCTS_PROFILE_WORKER_SCOPE();
+  Utils::Board thread_board = root_board;
+  while (true) {
+    work_state.wait(WorkState::Paused, std::memory_order::relaxed);
+    if (work_state.load(std::memory_order::relaxed) == WorkState::Stopped) {
+      break;
+    }
+    run_single_simulation(thread_board);
+    auto count = simulations_completed.fetch_add(1, std::memory_order::relaxed) + 1;
+    MCTS_PROFILE_INCREMENT(simulations);
+    if (count >= target_simulations) {
+      WorkState expected = WorkState::Running;
+      if (work_state.compare_exchange_strong(expected, WorkState::Paused, //
+                                             std::memory_order::relaxed, std::memory_order::relaxed)) {
+        work_state.notify_all();
+      }
+    }
+  }
+}
+
+void MCTSAgent::Impl::run_mcts() {
 #if defined(MCTS_ENABLE_PROFILE)
   MCTSProfiler::ProfileAggregator::instance().reset();
 #endif
-  simulations_started.store(0, std::memory_order::release);
-  simulations_completed.store(0, std::memory_order::release);
-  stop_search.store(false, std::memory_order::release);
-
-  // Start worker threads
-  worker_threads.clear();
-  for (int i = 0; i < num_threads; ++i) {
-    worker_threads.emplace_back(std::make_unique<std::thread>(&MCTSAgent::worker_loop, this));
-  }
-
-  // Wait for all threads to complete
-  for (auto &thread : worker_threads) {
-    if (thread && thread->joinable()) {
-      thread->join();
-    }
-  }
+  simulations_completed.store(0, std::memory_order::relaxed);
+  work_state.store(WorkState::Running, std::memory_order::relaxed);
+  work_state.notify_all();
+  work_state.wait(WorkState::Running, std::memory_order::relaxed);
 #if defined(MCTS_ENABLE_PROFILE)
   MCTSProfiler::ProfileAggregator::instance().print(
       static_cast<uint64_t>(simulations_completed.load(std::memory_order::acquire)));
 #endif
 }
 
-int MCTSAgent::last_move_idx() const { return root_node().prior_action_idx; }
+int MCTSAgent::Impl::last_move_idx() const { return root_node().prior_action_idx; }
 
-int MCTSAgent::next_move_idx() const {
+int MCTSAgent::Impl::next_move_idx() const {
   const auto &root = root_node();
   int max_visits = -1;
   int best_move_idx = -1;
@@ -681,7 +705,8 @@ int MCTSAgent::next_move_idx() const {
   return best_move_idx;
 }
 
-void MCTSAgent::apply_move(int move_idx) {
+void MCTSAgent::Impl::apply_move(int move_idx) {
+  assert(work_state.load() != WorkState::Running);
   auto &old_root = this->root_node();
   if (move_idx < 0 || move_idx >= Config::BOARD_SQUARES) {
     throw std::out_of_range("MCTS move index is outside the board");
@@ -690,12 +715,6 @@ void MCTSAgent::apply_move(int move_idx) {
     throw std::invalid_argument("MCTS move is not legal in the current position");
   }
 
-  for (auto &thread : worker_threads) {
-    if (thread && thread->joinable()) {
-      thread->join();
-    }
-  }
-  worker_threads.clear();
   auto [r, c] = Utils::index_to_coordinate(move_idx);
   root_board[r][c] = old_root.current_color;
   if (old_root.children.get(move_idx) == nullptr) {
@@ -706,6 +725,28 @@ void MCTSAgent::apply_move(int move_idx) {
   // Ensure new root is evaluated (no race condition for root)
   if (!root_ptr->is_end_node()) {
     root_ptr->stats->backup_factors.store({0, EXPANDING});
-    root_ptr->evaluate_with_network(root_board);
+    root_ptr->evaluate_sync(root_board);
   }
 }
+
+// MCTSAgent forwarding implementations
+
+MCTSAgent::MCTSAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, int num_threads,
+                     int target_simulations)
+    : impl_(std::make_unique<Impl>(initial_board, player_color, num_threads, target_simulations)) {}
+
+MCTSAgent::~MCTSAgent() = default;
+
+const Utils::Board &MCTSAgent::last_move_board() const { return impl_->last_move_board(); }
+
+void MCTSAgent::apply_move(int move_idx) { impl_->apply_move(move_idx); }
+
+void MCTSAgent::generate_next_move() { impl_->generate_next_move(); }
+
+int MCTSAgent::next_move_idx() const { return impl_->next_move_idx(); }
+
+float MCTSAgent::get_win_rate() const { return impl_->get_win_rate(); }
+
+Utils::STONE_COLOR MCTSAgent::get_current_player() const { return impl_->get_current_player(); }
+
+} // namespace MCTS

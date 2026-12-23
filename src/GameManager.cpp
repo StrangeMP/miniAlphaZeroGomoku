@@ -1,4 +1,5 @@
 #include "GameManager.hpp"
+#include "config.hpp"
 #include "forbid.hpp"
 #include "mcts.hpp"
 #include "network.hpp"
@@ -10,23 +11,260 @@
 #include <print>
 #include <stdexcept>
 
-GameManager::GameManager() { settings.loadFromFile(); }
+void ConsoleUI::clear_screen() {
+#if defined(_WIN32) || defined(_WIN64)
+  std::system("cls");
+#else
+  std::system("clear");
+#endif
+}
+
+void ConsoleUI::print_board(const Utils::Board &board) {
+  clear_screen();
+  std::print("\n");
+  std::print("   ");
+  for (int i = 0; i < Config::BOARD_SIZE; i++) {
+    std::print("{:2} ", i + 1);
+  }
+  std::print("\n");
+
+  for (int i = 0; i < Config::BOARD_SIZE; i++) {
+    std::print("{:2} ", i + 1);
+    for (int j = 0; j < Config::BOARD_SIZE; j++) {
+      char cell = '.';
+      if (board[i][j] == Utils::BLACK)
+        cell = 'X';
+      else if (board[i][j] == Utils::WHITE)
+        cell = 'O';
+      std::print(" {} ", cell);
+    }
+    std::print("{:2}\n", i + 1);
+  }
+
+  std::print("     ");
+  for (int i = 0; i < Config::BOARD_SIZE; i++) {
+    std::print("{:2} ", static_cast<char>('A' + i));
+  }
+  std::print("\n\n");
+}
+
+void ConsoleUI::add_message(const std::string &message) {
+  if (!message_buffer.empty()) {
+    message_buffer += "\n";
+  }
+  message_buffer += message;
+}
+
+void ConsoleUI::print_buffered_messages() {
+  if (!message_buffer.empty()) {
+    std::println("{}", message_buffer);
+  }
+}
+
+void ConsoleUI::clear_message_buffer() { message_buffer.clear(); }
+
+void ConsoleUI::print_board_with_messages(const Utils::Board &board) {
+  print_board(board);
+  print_buffered_messages();
+  clear_message_buffer();
+}
+
+ConsoleUI::MainMenuChoice ConsoleUI::show_main_menu() {
+  std::println("\n=== Gomoku Game ===");
+  std::println("1. Start Game");
+  std::println("2. Settings");
+  std::println("3. Exit");
+  int choice = get_player_choice(1, 3, "Choose");
+  return static_cast<MainMenuChoice>(choice);
+}
+
+ConsoleUI::GameSetupChoice ConsoleUI::show_game_setup_menu() {
+  std::println("\n=== Game Setup ===");
+  std::println("Choose first turn:");
+  std::println("1. Player first");
+  std::println("2. AI first");
+  int choice = get_player_choice(1, 2, "Choose");
+  return static_cast<GameSetupChoice>(choice);
+}
+
+ConsoleUI::OpeningChoice ConsoleUI::show_fixed_opening_menu() {
+  std::println("\n=== Fixed Opening Selection ===");
+  std::println("Choose a fixed opening:");
+  std::println("1. 疏星局 (best opening) (B:H8,W:H9;B:J10)");
+  std::println("2. 长星局 (B:H8;W:I9;B:J10)");
+  std::println("3. 流星局 (B:H8;W:I9;B:J6)");
+  std::println("4. 自定义开局(input 2 coordinates)");
+  int choice = get_player_choice(1, 4, "Choose");
+  return static_cast<OpeningChoice>(choice);
+}
+
+bool ConsoleUI::ask_for_swap() {
+  std::print("Do you want to swap colors? (y/n): ");
+  std::string swap_input;
+  std::cin >> swap_input;
+  return (swap_input == "y" || swap_input == "Y");
+}
+
+CoordinateResult ConsoleUI::get_user_coordinate(const Utils::Board &board, const std::string &prompt) {
+  CoordinateResult result;
+  bool valid_coordinate = false;
+
+  while (!valid_coordinate) {
+    std::string coord_input;
+    std::print("{}: ", prompt);
+    std::cin >> coord_input;
+
+    result = parse_coordinate(coord_input);
+    if (!result.valid) {
+      std::println("{}", result.error_message);
+      continue;
+    }
+
+    if (board[result.y][result.x] == Utils::EMPTY) {
+      valid_coordinate = true;
+    } else {
+      std::println("Position already occupied! Please choose another position.");
+    }
+  }
+  return result;
+}
+
+std::string ConsoleUI::get_user_command(Utils::STONE_COLOR player_color) {
+  std::print("Your turn ({}): ", (player_color == Utils::BLACK ? "Black" : "White"));
+  std::string input;
+  std::cin >> input;
+  return input;
+}
+
+void ConsoleUI::display_coordinate_list(const std::vector<int> &moves, const std::string &title) {
+  std::println("{}", title);
+  for (size_t i = 0; i < moves.size(); i++) {
+    std::print("{}. {}\t", i + 1, index_to_coordinate(moves[i]));
+  }
+  std::print("\n");
+}
+
+int ConsoleUI::get_player_choice(int min_val, int max_val, const std::string &prompt) {
+  int value;
+  while (true) {
+    std::print("{}: ", prompt);
+    std::cin >> value;
+    if (std::cin.good() && value >= min_val && value <= max_val) {
+      return value;
+    }
+    std::cin.clear();
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    std::println("Invalid input! Please enter a number between {} and {}.", min_val, max_val);
+  }
+}
+
+void ConsoleUI::show_game_start_instructions() {
+  std::println("\n=== Game Start ===");
+  std::println("Instructions:");
+  std::println("- Place stone: Enter coordinates (e.g., H8)");
+  std::println("- Undo: Enter 'undo'");
+  std::println("- Quit: Enter 'quit'\n");
+}
+
+void ConsoleUI::show_ai_thinking() { add_message("AI is thinking..."); }
+
+void ConsoleUI::show_ai_move(int move_idx, long long time_ms) {
+  int r = move_idx / Config::BOARD_SIZE;
+  int c = move_idx % Config::BOARD_SIZE;
+  char col = 'A' + c;
+  add_message(std::format("AI placed stone: {}{} | Time: {}ms", col, r + 1, time_ms));
+}
+
+void ConsoleUI::show_player_move(const std::string &input) { add_message(std::format("You placed stone: {}", input)); }
+
+void ConsoleUI::show_winner(Utils::STONE_COLOR winner) {
+  clear_screen();
+  std::string winner_str = (winner == Utils::BLACK ? "Black" : "White");
+  std::println("{} wins!", winner_str);
+}
+
+void ConsoleUI::show_draw() { std::println("Game is a draw!"); }
+
+void ConsoleUI::show_final_board(const Utils::Board &board) {
+  std::println("\n=== Final Board ===");
+  print_board(board);
+}
+
+void ConsoleUI::show_game_summary(double total_thinking_time) {
+  int total_seconds = static_cast<int>(total_thinking_time);
+  int minutes = total_seconds / 60;
+  int seconds = total_seconds % 60;
+  std::println("\n=== Game Summary ===");
+  std::println("Total AI thinking time: {:02}:{:02} (MM:SS)", minutes, seconds);
+}
+
+void ConsoleUI::show_game_record(const std::string &record, const std::string &filename) {
+  std::println("\n=== Game Record ===");
+  std::println("{}", record);
+  std::println("\nGame record saved to: {}", filename);
+}
+
+void ConsoleUI::wait_for_key() {
+  std::println("\nPress any key to return to main menu...");
+  std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+  std::cin.get();
+}
+
+void ConsoleUI::print_message(const std::string &message) { std::println("{}", message); }
+
+CoordinateResult ConsoleUI::parse_coordinate(const std::string &input) {
+  CoordinateResult result = {false, -1, -1, -1, ""};
+
+  if (input.length() < 2) {
+    result.error_message = "Invalid input format! Please use format: Letter + Number (e.g., H8).";
+    return result;
+  }
+
+  char col = input[0];
+  int row;
+  try {
+    row = std::stoi(input.substr(1));
+  } catch (const std::exception &) {
+    result.error_message = "Invalid row number! Please enter a valid number.";
+    return result;
+  }
+
+  int x = col - 'A';
+  int y = row - 1;
+
+  if (x < 0 || x >= Config::BOARD_SIZE || y < 0 || y >= Config::BOARD_SIZE) {
+    result.error_message = "Invalid coordinates! Please enter valid coordinates (e.g., A1-O15).";
+    return result;
+  }
+
+  result.valid = true;
+  result.x = x;
+  result.y = y;
+  result.index = y * Config::BOARD_SIZE + x;
+  return result;
+}
+
+std::string ConsoleUI::index_to_coordinate(int index) {
+  if (index < 0 || index >= Config::BOARD_SQUARES) {
+    return "INVALID";
+  }
+  int r = index / Config::BOARD_SIZE;
+  int c = index % Config::BOARD_SIZE;
+  char col = 'A' + c;
+  return std::string(1, col) + std::to_string(r + 1);
+}
 
 void GameManager::run() {
   while (true) {
     std::println("\n=== Gomoku Agent Arena ===");
     std::println("1. Start a game");
-    std::println("2. Settings");
-    std::println("3. Exit");
-    switch (ui.get_player_choice(1, 3, "Choose")) {
-    case 1:
-      play_game();
-      break;
-    case 2:
-      ui.show_settings_menu(settings);
-      break;
-    case 3:
-      return;
+    std::println("2. Exit");
+    switch (ui.get_player_choice(1, 2, "Choose")) {
+      case 1:
+        play_game();
+        break;
+      case 2:
+        return;
     }
   }
 }
@@ -41,12 +279,12 @@ GameManager::AgentKind GameManager::select_agent(const std::string &competitor_n
 
 std::string GameManager::agent_kind_name(AgentKind kind) const {
   switch (kind) {
-  case AgentKind::MCTS:
-    return "MCTS";
-  case AgentKind::NETWORK:
-    return "Network";
-  case AgentKind::HUMAN:
-    return "Human";
+    case AgentKind::MCTS:
+      return "MCTS";
+    case AgentKind::NETWORK:
+      return "Network";
+    case AgentKind::HUMAN:
+      return "Human";
   }
   throw std::logic_error("Unknown agent kind");
 }
@@ -57,24 +295,24 @@ std::string GameManager::competitor_label(const Competitor &competitor) const {
 }
 
 GameManager::Competitor GameManager::create_competitor(const std::string &name, Utils::STONE_COLOR color,
-                                                        AgentKind kind, const Utils::Board &initial_board) {
+                                                       AgentKind kind, const Utils::Board &initial_board) {
   std::unique_ptr<Agent> agent;
   switch (kind) {
-  case AgentKind::MCTS:
-    agent = std::make_unique<MCTS::MCTSAgent>(initial_board, Utils::BLACK, settings);
-    break;
-  case AgentKind::NETWORK:
-    agent = std::make_unique<NetworkAgent>(initial_board, Utils::BLACK, settings);
-    break;
-  case AgentKind::HUMAN:
-    agent = std::make_unique<HumanAgent>(initial_board, Utils::BLACK);
-    break;
+    case AgentKind::MCTS:
+      agent = std::make_unique<MCTS::MCTSAgent>(initial_board, Utils::BLACK);
+      break;
+    case AgentKind::NETWORK:
+      agent = std::make_unique<NetworkAgent>(initial_board, Utils::BLACK);
+      break;
+    case AgentKind::HUMAN:
+      agent = std::make_unique<HumanAgent>(initial_board, Utils::BLACK);
+      break;
   }
   return {name, color, kind, std::move(agent)};
 }
 
 GameManager::Competitor &GameManager::competitor_for_color(Competitor &first, Competitor &second,
-                                                            Utils::STONE_COLOR color) const {
+                                                           Utils::STONE_COLOR color) const {
   if (first.color == color) {
     return first;
   }
@@ -115,15 +353,17 @@ int GameManager::choose_opening_move(Competitor &opener, const Utils::Board &boa
       }
       const auto [row, col] = Utils::index_to_coordinate(move_idx);
       if (std::abs(row - center) > radius || std::abs(col - center) > radius) {
-        std::println("That move is outside the required central {}x{} opening area. Try again.",
-                     radius * 2 + 1, radius * 2 + 1);
+        std::println("That move is outside the required central {}x{} opening area. Try again.", radius * 2 + 1,
+                     radius * 2 + 1);
         continue;
       }
       return move_idx;
     }
   }
 
-  auto evaluation = Network::evaluate(board, color);
+  Network::ResultType evaluation;
+  auto &[policy, value] = evaluation;
+  Network::InferEngine::getInstance().evalSync(board, color, policy, value);
   int best_move = -1;
   float best_policy = -std::numeric_limits<float>::infinity();
   std::optional<ForbidChecker> forbidden;
@@ -132,12 +372,12 @@ int GameManager::choose_opening_move(Competitor &opener, const Utils::Board &boa
   }
   for (int move_idx = 0; move_idx < Config::BOARD_SQUARES; ++move_idx) {
     const auto [row, col] = Utils::index_to_coordinate(move_idx);
-    if (std::abs(row - center) > radius || std::abs(col - center) > radius ||
-        board[row][col] != Utils::EMPTY || (forbidden && forbidden->isForbidden(move_idx))) {
+    if (std::abs(row - center) > radius || std::abs(col - center) > radius || board[row][col] != Utils::EMPTY ||
+        (forbidden && forbidden->isForbidden(move_idx))) {
       continue;
     }
-    if (evaluation->first[move_idx] > best_policy) {
-      best_policy = evaluation->first[move_idx];
+    if (policy[move_idx] > best_policy) {
+      best_policy = policy[move_idx];
       best_move = move_idx;
     }
   }
@@ -180,14 +420,16 @@ std::vector<int> GameManager::get_fifth_move_candidates(Competitor &black, const
     return candidates;
   }
 
-  auto evaluation = Network::evaluate(board, Utils::BLACK);
+  Network::ResultType evaluation;
+  auto &[policy, value] = evaluation;
+  Network::InferEngine::getInstance().evalSync(board, Utils::BLACK, policy, value);
   std::vector<std::pair<int, float>> policy_moves;
   policy_moves.reserve(Config::BOARD_SQUARES);
   ForbidChecker forbidden(board);
   for (int move_idx = 0; move_idx < Config::BOARD_SQUARES; ++move_idx) {
     const auto [row, col] = Utils::index_to_coordinate(move_idx);
     if (board[row][col] == Utils::EMPTY && !forbidden.isForbidden(move_idx)) {
-      policy_moves.emplace_back(move_idx, evaluation->first[move_idx]);
+      policy_moves.emplace_back(move_idx, policy[move_idx]);
     }
   }
   std::sort(policy_moves.begin(), policy_moves.end(),
@@ -206,8 +448,7 @@ std::vector<int> GameManager::get_fifth_move_candidates(Competitor &black, const
   return candidates;
 }
 
-int GameManager::choose_fifth_move(Competitor &white, const Utils::Board &board,
-                                   const std::vector<int> &candidates) {
+int GameManager::choose_fifth_move(Competitor &white, const Utils::Board &board, const std::vector<int> &candidates) {
   if (white.kind == AgentKind::HUMAN) {
     std::println("Choose one of Black's fifth-move options:");
     for (size_t i = 0; i < candidates.size(); ++i) {
@@ -224,9 +465,11 @@ int GameManager::choose_fifth_move(Competitor &white, const Utils::Board &board,
     Utils::Board candidate_board = board;
     const auto [row, col] = Utils::index_to_coordinate(candidate);
     candidate_board[row][col] = Utils::BLACK;
-    auto evaluation = Network::evaluate(candidate_board, Utils::WHITE);
-    if (evaluation->second > best_value) {
-      best_value = evaluation->second;
+    Network::ResultType evaluation;
+    auto &[policy, value] = evaluation;
+    Network::InferEngine::getInstance().evalSync(candidate_board, Utils::WHITE, policy, value);
+    if (value > best_value) {
+      best_value = value;
       best_move = candidate;
     }
   }
@@ -267,8 +510,8 @@ void GameManager::play_game() {
     }
     apply_move(first, second, move_idx);
     const auto [row, col] = Utils::index_to_coordinate(move_idx);
-    std::println("{} played {}{} as part of the opening.", competitor_label(first),
-                 static_cast<char>('A' + col), row + 1);
+    std::println("{} played {}{} as part of the opening.", competitor_label(first), static_cast<char>('A' + col),
+                 row + 1);
     print_board(first.agent->last_move_board(), move_idx);
     print_win_rates(first, second, std::nullopt, false);
   }
@@ -282,15 +525,14 @@ void GameManager::play_game() {
   } else {
     const float white_win_rate = second.agent->get_win_rate();
     swap_colors = white_win_rate < 0.5f;
-    std::println("{} chooses {} (estimated White win rate: {:.1f}%).", second.name,
-                 swap_colors ? "Black" : "White", white_win_rate * 100.0f);
+    std::println("{} chooses {} (estimated White win rate: {:.1f}%).", second.name, swap_colors ? "Black" : "White",
+                 white_win_rate * 100.0f);
   }
   if (swap_colors) {
     std::swap(first.color, second.color);
   }
-  std::println("Final colors: {} is {}; {} is {}.", first.name,
-               first.color == Utils::BLACK ? "Black" : "White", second.name,
-               second.color == Utils::BLACK ? "Black" : "White");
+  std::println("Final colors: {} is {}; {} is {}.", first.name, first.color == Utils::BLACK ? "Black" : "White",
+               second.name, second.color == Utils::BLACK ? "Black" : "White");
 
   Utils::STONE_COLOR current_player = Utils::WHITE;
   int move_count = 3;
@@ -308,8 +550,8 @@ void GameManager::play_game() {
       apply_move(first, second, selected_move);
       ++move_count;
       const auto [row, col] = Utils::index_to_coordinate(selected_move);
-      std::println("{} offered {}{}; {} selected it.", competitor_label(black),
-                   static_cast<char>('A' + col), row + 1, competitor_label(white));
+      std::println("{} offered {}{}; {} selected it.", competitor_label(black), static_cast<char>('A' + col), row + 1,
+                   competitor_label(white));
       print_board(first.agent->last_move_board(), selected_move);
       if (is_winning_move(first.agent->last_move_board(), selected_move, Utils::BLACK)) {
         std::println("{} wins!", black.name);
@@ -330,8 +572,7 @@ void GameManager::play_game() {
         throw std::runtime_error(competitor.name + " returned no move");
       }
       const auto winner = current_player == Utils::BLACK ? Utils::WHITE : Utils::BLACK;
-      std::println("{} resigns. {} wins.", competitor.name,
-                   competitor_for_color(first, second, winner).name);
+      std::println("{} resigns. {} wins.", competitor.name, competitor_for_color(first, second, winner).name);
       print_win_rates(first, second, winner, false);
       return;
     }
@@ -398,8 +639,8 @@ bool GameManager::is_winning_move(const Utils::Board &board, int move_idx, Utils
     for (int sign : {-1, 1}) {
       int next_row = row + sign * direction[0];
       int next_col = col + sign * direction[1];
-      while (next_row >= 0 && next_row < Config::BOARD_SIZE && next_col >= 0 &&
-             next_col < Config::BOARD_SIZE && board[next_row][next_col] == color) {
+      while (next_row >= 0 && next_row < Config::BOARD_SIZE && next_col >= 0 && next_col < Config::BOARD_SIZE &&
+             board[next_row][next_col] == color) {
         ++count;
         next_row += sign * direction[0];
         next_col += sign * direction[1];
@@ -439,14 +680,13 @@ void GameManager::print_board(const Utils::Board &board, int last_move_idx) cons
 }
 
 void GameManager::print_win_rates(const Competitor &first, const Competitor &second,
-                                 std::optional<Utils::STONE_COLOR> winner, bool draw) const {
-  std::println("Win-rate estimates: {} {} | {} {}",
-               competitor_label(first), format_win_rate(first, winner, draw),
+                                  std::optional<Utils::STONE_COLOR> winner, bool draw) const {
+  std::println("Win-rate estimates: {} {} | {} {}", competitor_label(first), format_win_rate(first, winner, draw),
                competitor_label(second), format_win_rate(second, winner, draw));
 }
 
-std::string GameManager::format_win_rate(const Competitor &competitor,
-                                         std::optional<Utils::STONE_COLOR> winner, bool draw) const {
+std::string GameManager::format_win_rate(const Competitor &competitor, std::optional<Utils::STONE_COLOR> winner,
+                                         bool draw) const {
   if (winner.has_value()) {
     return *winner == competitor.color ? "100.0%" : "0.0%";
   }

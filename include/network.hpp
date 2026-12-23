@@ -1,69 +1,60 @@
 #pragma once
-#include "GameSettings.hpp"
 #include "agent.hpp"
 #include "compute.hpp"
 #include "forbid.hpp"
+#include "mcts.hpp"
 #include "utils.hpp"
 #include <algorithm>
 #include <cstddef>
-#include <limits>
-#include <memory>
+#include <thread>
 #include <utility>
-#include <vector>
 
-struct Network {
-  using WEIGHT_T = float;
-  static constexpr size_t BOARD_SIZE = 15;
-  static constexpr size_t TENSOR_SIZE = 15;
-  static constexpr size_t IN_BIN_CHANNELS = 22;
-  static constexpr size_t IN_GLOBAL_CHANNELS = 39;
-  /*
+namespace MCTS {
+struct Node;
+} // namespace MCTS
+
+namespace Network {
+using WEIGHT_T = float;
+static constexpr size_t BOARD_SIZE = 15;
+static constexpr size_t TENSOR_SIZE = 15;
+static constexpr size_t IN_BIN_CHANNELS = 22;
+static constexpr size_t IN_GLOBAL_CHANNELS = 39;
+/*
 --- TensorRT Inference Results ---
 Policy Logits:
-  - Shape: (B, 1, 225)
-  - DType: float32
+- Shape: (B, 1, 225)
+- DType: float32
 
 Value Logits:
-  - Shape: (B, 1)
-  - DType: float32
-  */
+- Shape: (B, 1)
+- DType: float32
+*/
 
-  using BinaryInputUnit_T = Tensor<WEIGHT_T, IN_BIN_CHANNELS, TENSOR_SIZE, TENSOR_SIZE>;
-  using GlobalInputUnit_T = Vec<WEIGHT_T, IN_GLOBAL_CHANNELS>;
-  using InputUnit_T = std::pair<BinaryInputUnit_T, GlobalInputUnit_T>;
-  using PolicyOut_T = Vec<float, BOARD_SIZE * BOARD_SIZE>;
-  using ValueOut_T = float;
-  using ResultType = std::pair<PolicyOut_T, ValueOut_T>;
-  using ResultPtr = std::unique_ptr<ResultType>;
+using BinaryIn_T = Tensor<WEIGHT_T, IN_BIN_CHANNELS, TENSOR_SIZE, TENSOR_SIZE>;
+using GlobalIn_T = Vec<WEIGHT_T, IN_GLOBAL_CHANNELS>;
+using PolicyOut_T = Vec<float, BOARD_SIZE * BOARD_SIZE>;
+using ValueOut_T = float;
+using ResultType = std::pair<PolicyOut_T, ValueOut_T>;
 
-  static ResultPtr evaluate(const Utils::Board &board, Utils::STONE_COLOR player);
-  static InputUnit_T prepareInput(const Matrix<Utils::STONE_COLOR, BOARD_SIZE, BOARD_SIZE> &board,
-                                  Utils::STONE_COLOR player);
-};
+class InferEngine {
+  using Node = MCTS::Node;
+  class Impl;
 
-// Owns a single TensorRT engine/context, one non-blocking CUDA stream,
-// and one set of pinned host + device buffers sized for Config::MAX_BATCH_SIZE.
-// Not thread-safe: owned and invoked exclusively by InferenceDispatcher's worker thread.
-class TensorRTRunner {
 public:
-  TensorRTRunner();
-  ~TensorRTRunner();
-
-  TensorRTRunner(const TensorRTRunner &) = delete;
-  TensorRTRunner &operator=(const TensorRTRunner &) = delete;
-  TensorRTRunner(TensorRTRunner &&) = delete;
-  TensorRTRunner &operator=(TensorRTRunner &&) = delete;
-
-  Network::BinaryInputUnit_T *binary_input_buffer() noexcept;
-  Network::GlobalInputUnit_T *global_input_buffer() noexcept;
-  const Network::PolicyOut_T *policy_output_buffer() const noexcept;
-  const Network::ValueOut_T *value_output_buffer() const noexcept;
-
-  // Runs H2D -> enqueueV3 -> D2H -> cudaStreamSynchronize for [0, batch_size).
-  void execute(int batch_size);
+  static InferEngine &getInstance();
+  void submitAsync(Node *node, const Utils::Board &board, Utils::STONE_COLOR player_color);
+  void evalSync(Node *node, const Utils::Board &board, Utils::STONE_COLOR player_color);
 
 private:
-  struct Impl;
+  InferEngine() = default;
+  ~InferEngine() = default;
+
+  InferEngine(const InferEngine &) = delete;
+  InferEngine &operator=(const InferEngine &) = delete;
+  InferEngine(InferEngine &&) = delete;
+  InferEngine &operator=(InferEngine &&) = delete;
+
+  void workerLoop();
   std::unique_ptr<Impl> impl_;
 };
 
@@ -75,7 +66,7 @@ private:
   int cached_next_move = -1;
 
 public:
-  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color, const GameSettings &settings)
+  NetworkAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color)
       : current_board(initial_board), current_player(player_color) {}
 
   const Utils::Board &last_move_board() const override { return current_board; }
@@ -103,8 +94,9 @@ public:
   }
 
   void generate_next_move() override {
-    auto result = Network::evaluate(current_board, current_player);
-    auto &[policy, value] = *result;
+    ResultType result;
+    auto &[policy, value] = result;
+    InferEngine::getInstance().evalSync(MCTS::global_dummy_node(current_player), current_board, current_player);
 
     float best_value = -std::numeric_limits<float>::infinity();
     int best_move = -1;
@@ -128,9 +120,15 @@ public:
   int next_move_idx() const override { return cached_next_move; }
 
   float get_win_rate() const override {
-    auto result = Network::evaluate(current_board, current_player);
-    return std::clamp((result->second + 1.0f) / 2.0f, 0.0f, 1.0f);
+    ResultType result;
+    auto &[policy, value] = result;
+    InferEngine::getInstance().evalSync(MCTS::global_dummy_node(current_player), current_board, current_player);
+    return std::clamp((value + 1.0f) / 2.0f, 0.0f, 1.0f);
   }
 
   Utils::STONE_COLOR get_current_player() const override { return current_player; }
 };
+
+} // namespace Network
+
+using Network::NetworkAgent;

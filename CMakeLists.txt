@@ -75,21 +75,16 @@ endif()
 add_executable(main
     src/main.cpp
     src/network.cpp
-    src/dispatcher.cpp
     src/forbid.cpp
     src/mcts.cpp
-    src/ConsoleUI.cpp
     src/GameManager.cpp
-    src/GameSettings.cpp
 )
 
 add_executable(profile_mcts
     src/profile_mcts.cpp
     src/network.cpp
-    src/dispatcher.cpp
     src/forbid.cpp
     src/mcts.cpp
-    src/GameSettings.cpp
 )
 
 # Add compile definitions for Debug and Release after defining the targets

@@ -60,12 +60,9 @@ BenchmarkOptions parse_options(int argc, char **argv) {
 }
 
 void run_search(int threads, int simulations) {
-  GameSettings settings;
-  settings.set("Thread count", threads);
-  settings.set("MCTS simulations per move", simulations);
   Utils::Board board{};
-  MCTS::MCTSAgent agent(board, Utils::BLACK, settings);
-  agent.run_mcts();
+  MCTS::MCTSAgent agent(board, Utils::BLACK, threads, simulations);
+  agent.generate_next_move();
 }
 
 } // namespace
@@ -80,11 +77,8 @@ int main(int argc, char **argv) {
     run_search(options.threads, options.warmup_simulations);
 
     std::cout << "Measured search: " << options.simulations << " simulations\n";
-    GameSettings settings;
-    settings.set("Thread count", options.threads);
-    settings.set("MCTS simulations per move", options.simulations);
     Utils::Board board{};
-    MCTS::MCTSAgent measured_agent(board, Utils::BLACK, settings);
+    MCTS::MCTSAgent measured_agent(board, Utils::BLACK, options.threads, options.simulations);
 #if defined(MCTS_ENABLE_NVTX)
     const cudaError_t start_status = cudaProfilerStart();
     if (start_status != cudaSuccess) {
@@ -103,7 +97,7 @@ int main(int argc, char **argv) {
                                std::to_string(static_cast<int>(stop_status)));
     }
 #else
-    measured_agent.run_mcts();
+    measured_agent.generate_next_move();
 #endif
 
     dispatcher.stop();
