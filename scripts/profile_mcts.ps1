@@ -57,7 +57,7 @@ if (-not (Test-Path $exePath)) {
 }
 
 if ($Mode -eq "Counters") {
-    foreach ($threadCount in @(1, 2, 4, 8, 16, 32)) {
+    foreach ($threadCount in @(1, 2, 4, 6, 8, 12)) {
         Write-Host "`n--- MCTS profiling: $threadCount threads ---"
         & $exePath --threads $threadCount --sims $Sims --warmup-sims $WarmupSims
         if ($LASTEXITCODE -ne 0) {
@@ -66,7 +66,7 @@ if ($Mode -eq "Counters") {
     }
 } else {
     if ([string]::IsNullOrWhiteSpace($ReportName)) {
-        $ReportName = Join-Path $repoRoot ("profile-mcts-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+        $ReportName = Join-Path $repoRoot ("profile\" + "profile-mcts-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
     }
     # Windows Nsight Systems does not offer the osrt trace provider; context switches use ETW below.
     $profileArgs = @(

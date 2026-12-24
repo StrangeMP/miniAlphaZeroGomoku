@@ -1,22 +1,33 @@
 #pragma once
 #include <chrono>
 #include <cstddef>
+#include <string>
+
 namespace Config {
+// Compile-time structural constants (fixed board geometry & triple-buffer count).
 inline constexpr int BOARD_SIZE = 15;
 inline constexpr int BOARD_SQUARES = BOARD_SIZE * BOARD_SIZE;
-
-inline constexpr int MAX_BATCH_SIZE = 8;
-
-inline const char *ENGINE_PATH = "engine/engine_fp16_reduced_16-32_conv.trt";
-
 inline constexpr int NUM_BATCH_BUFFERS = 3;
 
-inline constexpr auto BATCH_TIMEOUT = std::chrono::microseconds(500);
+// Runtime settings loaded from config.yaml (no rebuild required on edit).
+struct Settings {
+  std::string engine_path = "engine/engine_fp16_reduced_16-32_conv.trt";
+  int max_batch_size = 8;
+  int max_consecutive_collisions = 8;
+  std::chrono::microseconds batch_timeout{500};
 
-inline const char *AI_NAME = "AI";
-inline const char *PLAYER_NAME = "Player";
-inline constexpr float C_PUCT = 1.0f;
-inline constexpr int THREAD_COUNT = 4;
-inline constexpr int THINKING_TIME_MS = 1000;
-inline constexpr int MCTS_SIMULATIONS = 800;
+  std::string ai_name = "AI";
+  std::string player_name = "Player";
+  float c_puct = 1.0f;
+  int thread_count = 4;
+  int thinking_time_ms = 1000;
+  int mcts_simulations = 800;
+};
+
+// Explicitly load settings from a YAML file (call before creating InferEngine/MCTSAgent).
+void load(const std::string &path);
+
+// Access the active runtime settings (auto-loads "config.yaml" on first call if load() wasn't called).
+const Settings &get();
+
 } // namespace Config

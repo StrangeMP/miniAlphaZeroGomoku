@@ -2,12 +2,14 @@
 #include "agent.hpp"
 #include "compute.hpp"
 #include "forbid.hpp"
-#include "mcts.hpp"
 #include "utils.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
-#include <thread>
+#include <limits>
+#include <memory>
 #include <utility>
+#include <vector>
 
 namespace MCTS {
 struct Node;
@@ -42,19 +44,22 @@ class InferEngine {
 
 public:
   static InferEngine &getInstance();
+  void acquirePermit();
+  void releasePermit();
   void submitAsync(Node *node, const Utils::Board &board, Utils::STONE_COLOR player_color);
-  void evalSync(Node *node, const Utils::Board &board, Utils::STONE_COLOR player_color);
+  void evalSync(const Utils::Board &board, Utils::STONE_COLOR player_color, PolicyOut_T &policy, ValueOut_T &value);
+  void requestFlush();
+  void drain();
 
 private:
-  InferEngine() = default;
-  ~InferEngine() = default;
+  InferEngine();
+  ~InferEngine();
 
   InferEngine(const InferEngine &) = delete;
   InferEngine &operator=(const InferEngine &) = delete;
   InferEngine(InferEngine &&) = delete;
   InferEngine &operator=(InferEngine &&) = delete;
 
-  void workerLoop();
   std::unique_ptr<Impl> impl_;
 };
 
@@ -96,7 +101,7 @@ public:
   void generate_next_move() override {
     ResultType result;
     auto &[policy, value] = result;
-    InferEngine::getInstance().evalSync(MCTS::global_dummy_node(current_player), current_board, current_player);
+    InferEngine::getInstance().evalSync(current_board, current_player, policy, value);
 
     float best_value = -std::numeric_limits<float>::infinity();
     int best_move = -1;
@@ -122,7 +127,7 @@ public:
   float get_win_rate() const override {
     ResultType result;
     auto &[policy, value] = result;
-    InferEngine::getInstance().evalSync(MCTS::global_dummy_node(current_player), current_board, current_player);
+    InferEngine::getInstance().evalSync(current_board, current_player, policy, value);
     return std::clamp((value + 1.0f) / 2.0f, 0.0f, 1.0f);
   }
 

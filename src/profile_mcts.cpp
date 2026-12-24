@@ -1,4 +1,4 @@
-#include "dispatcher.hpp"
+#include "config.hpp"
 #include "mcts.hpp"
 #include "mcts_profiler.hpp"
 #include <charconv>
@@ -6,6 +6,7 @@
 #include <exception>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #if defined(MCTS_ENABLE_NVTX)
@@ -18,6 +19,7 @@ struct BenchmarkOptions {
   int threads = 1;
   int simulations = 1000;
   int warmup_simulations = 100;
+  std::string config_path;
 };
 
 int parse_integer(std::string_view text, const char *option) {
@@ -34,7 +36,7 @@ BenchmarkOptions parse_options(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view name(argv[i]);
     if (name == "--help") {
-      std::cout << "Usage: profile_mcts [--threads N] [--sims M] [--warmup-sims W]\n";
+      std::cout << "Usage: profile_mcts [--threads N] [--sims M] [--warmup-sims W] [--config PATH]\n";
       std::exit(0);
     }
     if (i + 1 >= argc) {
@@ -42,6 +44,10 @@ BenchmarkOptions parse_options(int argc, char **argv) {
     }
     const char *value_argument = argv[i + 1];
     ++i;
+    if (name == "--config") {
+      options.config_path = value_argument;
+      continue;
+    }
     const int value = parse_integer(value_argument, name.data());
     if (name == "--threads") {
       options.threads = value;
@@ -68,10 +74,11 @@ void run_search(int threads, int simulations) {
 } // namespace
 
 int main(int argc, char **argv) {
-  auto &dispatcher = InferenceDispatcher::getInstance();
   try {
     const auto options = parse_options(argc, argv);
-    dispatcher.start();
+    if (!options.config_path.empty()) {
+      Config::load(options.config_path);
+    }
 
     std::cout << "Warmup: " << options.warmup_simulations << " simulations\n";
     run_search(options.threads, options.warmup_simulations);
@@ -86,7 +93,7 @@ int main(int argc, char **argv) {
                                std::to_string(static_cast<int>(start_status)));
     }
     try {
-      measured_agent.run_mcts();
+      measured_agent.generate_next_move();
     } catch (...) {
       cudaProfilerStop();
       throw;
@@ -100,11 +107,9 @@ int main(int argc, char **argv) {
     measured_agent.generate_next_move();
 #endif
 
-    dispatcher.stop();
     MCTS_PROFILE_PRINT_BATCHES();
     return 0;
   } catch (const std::exception &error) {
-    dispatcher.stop();
     std::cerr << "Profiling benchmark failed: " << error.what() << '\n';
     return 1;
   }

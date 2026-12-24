@@ -6,7 +6,6 @@
 
 namespace MCTS {
 struct Node;
-Node *global_dummy_node(Utils::STONE_COLOR color); // For network evaluation when no real node is available
 
 // Multithreaded MCTS Agent with worker thread pool
 class MCTSAgent : public Agent {
@@ -16,7 +15,8 @@ class MCTSAgent : public Agent {
 public:
   // Constructor and destructor
   MCTSAgent(const Utils::Board &initial_board, Utils::STONE_COLOR player_color,
-            int num_threads = Config::THREAD_COUNT, int target_simulations = Config::MCTS_SIMULATIONS);
+            int num_threads = Config::get().thread_count,
+            int target_simulations = Config::get().mcts_simulations);
   ~MCTSAgent() override;
 
   // Agent interface methods

@@ -39,6 +39,8 @@ struct ThreadProfileStats {
   uint64_t child_construct_ns = 0;
   uint64_t node_init_ns = 0;
   uint64_t eval_wait_ns = 0;
+  uint64_t backpressure_wait_ns = 0;
+  uint64_t buffer_swap_wait_ns = 0;
   uint64_t backup_ns = 0;
   uint64_t try_simulate_total_ns = 0;
   uint64_t slot_wait_ns = 0;
@@ -60,6 +62,11 @@ struct BatchProfileStats {
   uint64_t total_batch_size = 0;
   uint64_t min_batch_size = 0;
   uint64_t max_batch_size = 0;
+  uint64_t batch_wait_ns = 0;
+  uint64_t commit_wait_ns = 0;
+  uint64_t launch_ns = 0;
+  uint64_t gpu_sync_ns = 0;
+  uint64_t inline_backup_ns = 0;
 };
 
 class BatchProfileAggregator {
@@ -87,15 +94,39 @@ public:
                                   : std::min(total_.min_batch_size, stats.min_batch_size);
       total_.max_batch_size = std::max(total_.max_batch_size, stats.max_batch_size);
     }
+    total_.batch_wait_ns += stats.batch_wait_ns;
+    total_.commit_wait_ns += stats.commit_wait_ns;
+    total_.launch_ns += stats.launch_ns;
+    total_.gpu_sync_ns += stats.gpu_sync_ns;
+    total_.inline_backup_ns += stats.inline_backup_ns;
   }
 
   void print() const {
-    std::lock_guard lock(mutex_);
-    std::cout << "\n=== Inference batching ===\n"
-              << "Batches flushed: " << total_.batches << "\n"
-              << "Average batch size: "
-              << (total_.batches ? static_cast<double>(total_.total_batch_size) / total_.batches : 0.0) << "\n"
-              << "Min/max batch size: " << total_.min_batch_size << "/" << total_.max_batch_size << "\n";
+    BatchProfileStats s;
+    {
+      std::lock_guard lock(mutex_);
+      s = total_;
+    }
+    const uint64_t total_ns = s.batch_wait_ns + s.commit_wait_ns + s.launch_ns + s.gpu_sync_ns + s.inline_backup_ns;
+    const double total_ms = static_cast<double>(total_ns) / 1.0e6;
+    const auto row = [total_ms](const char *name, uint64_t ns) {
+      const double ms = static_cast<double>(ns) / 1.0e6;
+      const double pct = total_ms > 0.0 ? 100.0 * ms / total_ms : 0.0;
+      std::cout << std::left << std::setw(28) << name << std::right << std::setw(12) << std::fixed
+                << std::setprecision(3) << ms << " ms" << std::setw(9) << std::setprecision(2) << pct << "%\n";
+    };
+
+    std::cout << "\n=== Inference & triple-buffer pipeline ===\n"
+              << "Batches flushed: " << s.batches << "\n"
+              << "Average batch size: " << std::fixed << std::setprecision(2)
+              << (s.batches ? static_cast<double>(s.total_batch_size) / static_cast<double>(s.batches) : 0.0) << "\n"
+              << "Min/max batch size: " << s.min_batch_size << "/" << s.max_batch_size << "\n"
+              << "Inference thread time breakdown:\n";
+    row("batch fill wait", s.batch_wait_ns);
+    row("two-phase commit wait", s.commit_wait_ns);
+    row("async GPU launch", s.launch_ns);
+    row("cudaEventSynchronize", s.gpu_sync_ns);
+    row("inline backup callbacks", s.inline_backup_ns);
   }
 
 private:
@@ -114,6 +145,16 @@ inline BatchThreadLocal &batch_thread_local() {
   return local;
 }
 
+inline BatchProfileStats &sync_batch_generation() {
+  auto &local = batch_thread_local();
+  const uint64_t generation = BatchProfileAggregator::instance().generation();
+  if (local.generation != generation) {
+    local.stats = {};
+    local.generation = generation;
+  }
+  return local.stats;
+}
+
 inline void reset_batch_thread_stats() {
   auto &local = batch_thread_local();
   local.stats = {};
@@ -121,31 +162,22 @@ inline void reset_batch_thread_stats() {
 }
 
 inline void record_batch_size(uint64_t batch_size) {
-  auto &local = batch_thread_local();
-  const uint64_t generation = BatchProfileAggregator::instance().generation();
-  if (local.generation != generation) {
-    local.stats = {};
-    local.generation = generation;
-  }
-  ++local.stats.batches;
-  local.stats.total_batch_size += batch_size;
-  if (local.stats.batches == 1) {
-    local.stats.min_batch_size = batch_size;
-    local.stats.max_batch_size = batch_size;
+  auto &stats = sync_batch_generation();
+  ++stats.batches;
+  stats.total_batch_size += batch_size;
+  if (stats.batches == 1) {
+    stats.min_batch_size = batch_size;
+    stats.max_batch_size = batch_size;
   } else {
-    local.stats.min_batch_size = std::min(local.stats.min_batch_size, batch_size);
-    local.stats.max_batch_size = std::max(local.stats.max_batch_size, batch_size);
+    stats.min_batch_size = std::min(stats.min_batch_size, batch_size);
+    stats.max_batch_size = std::max(stats.max_batch_size, batch_size);
   }
 }
 
 inline void merge_batch_thread_stats() {
-  auto &local = batch_thread_local();
-  const uint64_t generation = BatchProfileAggregator::instance().generation();
-  if (local.generation != generation) {
-    local.stats = {};
-    local.generation = generation;
-  }
-  BatchProfileAggregator::instance().merge(local.stats);
+  auto &stats = sync_batch_generation();
+  BatchProfileAggregator::instance().merge(stats);
+  stats = {};
 }
 
 inline ThreadProfileStats &thread_stats() {
@@ -201,10 +233,11 @@ public:
     const double thread_ms = static_cast<double>(stats.try_simulate_total_ns) / 1.0e6;
     const uint64_t child_construct_exclusive_ns =
         stats.child_construct_ns > stats.node_init_ns ? stats.child_construct_ns - stats.node_init_ns : 0;
-    const uint64_t eval_dispatch_exclusive_ns =
-        stats.eval_wait_ns > stats.encoding_ns ? stats.eval_wait_ns - stats.encoding_ns : 0;
+    const uint64_t eval_sub_ns = stats.encoding_ns + stats.buffer_swap_wait_ns;
+    const uint64_t eval_dispatch_overhead_ns =
+        stats.eval_wait_ns > eval_sub_ns ? stats.eval_wait_ns - eval_sub_ns : 0;
     const uint64_t measured_stage_ns = stats.select_ns + child_construct_exclusive_ns + stats.node_init_ns +
-                                       eval_dispatch_exclusive_ns + stats.encoding_ns + stats.backup_ns;
+                                       stats.eval_wait_ns + stats.backup_ns;
     const uint64_t overhead_ns = stats.try_simulate_total_ns > measured_stage_ns
                                      ? stats.try_simulate_total_ns - measured_stage_ns
                                      : 0;
@@ -221,18 +254,21 @@ public:
               << "Throughput: "
               << (wall_ms > 0.0 ? 1000.0 * static_cast<double>(completed_simulations) / wall_ms : 0.0)
               << " simulations/sec\n"
-              << "Exclusive worker thread time breakdown:\n";
+              << "Exclusive worker search time breakdown (try_simulate total: " << thread_ms << " ms):\n";
     row("select_child", stats.select_ns);
     row("child construction", child_construct_exclusive_ns);
     row("node initialization", stats.node_init_ns);
-    row("network dispatch / wait", eval_dispatch_exclusive_ns);
+    row("buffer swap wait", stats.buffer_swap_wait_ns);
     row("input encoding", stats.encoding_ns);
-    row("backup", stats.backup_ns);
+    row("dispatch overhead", eval_dispatch_overhead_ns);
+    row("end-node backup", stats.backup_ns);
     row("unattributed / overhead", overhead_ns);
 
     const double retry_updates =
         static_cast<double>(stats.metrics_cas_updates + stats.backup_factors_cas_updates);
-    std::cout << "Descents: " << stats.total_descents << "\n"
+    std::cout << "Pre-descent backpressure wait: " << static_cast<double>(stats.backpressure_wait_ns) / 1.0e6
+              << " ms\n"
+              << "Descents: " << stats.total_descents << "\n"
               << "EXPANDING collisions: " << stats.collisions << " ("
               << (stats.total_descents ? 100.0 * static_cast<double>(stats.collisions) /
                                              static_cast<double>(stats.total_descents)
@@ -250,7 +286,7 @@ public:
                       : 0.0)
               << "\n"
               << "Slot waits: " << stats.slot_wait_count << " (" << static_cast<double>(stats.slot_wait_ns) / 1.0e6
-              << " ms); network wait: " << static_cast<double>(stats.eval_wait_ns) / 1.0e6 << " ms\n";
+              << " ms); submitAsync total: " << static_cast<double>(stats.eval_wait_ns) / 1.0e6 << " ms\n";
   }
 
 private:
@@ -260,6 +296,8 @@ private:
     MCTS_ADD_PROFILE_FIELD(child_construct_ns);
     MCTS_ADD_PROFILE_FIELD(node_init_ns);
     MCTS_ADD_PROFILE_FIELD(eval_wait_ns);
+    MCTS_ADD_PROFILE_FIELD(backpressure_wait_ns);
+    MCTS_ADD_PROFILE_FIELD(buffer_swap_wait_ns);
     MCTS_ADD_PROFILE_FIELD(backup_ns);
     MCTS_ADD_PROFILE_FIELD(try_simulate_total_ns);
     MCTS_ADD_PROFILE_FIELD(slot_wait_ns);
@@ -301,6 +339,8 @@ public:
 
 #define MCTS_PROFILE_SCOPE(field)                                                                                      \
   MCTSProfiler::ScopeTimer MCTS_PROFILE_JOIN(mcts_profile_timer_, __LINE__)(MCTSProfiler::thread_stats().field)
+#define MCTS_PROFILE_INFER_SCOPE(field)                                                                                \
+  MCTSProfiler::ScopeTimer MCTS_PROFILE_JOIN(mcts_infer_timer_, __LINE__)(MCTSProfiler::sync_batch_generation().field)
 #define MCTS_PROFILE_INCREMENT(field) (++MCTSProfiler::thread_stats().field)
 #define MCTS_PROFILE_ADD(field, value) (MCTSProfiler::thread_stats().field += static_cast<uint64_t>(value))
 #define MCTS_PROFILE_CAS_RETRY(field) (++MCTSProfiler::thread_stats().field, true)
@@ -309,9 +349,11 @@ public:
 #define MCTS_PROFILE_WORKER_SCOPE() MCTSProfiler::WorkerProfileScope mcts_profile_worker_scope
 #define MCTS_PROFILE_BATCH_WORKER_SCOPE() MCTSProfiler::BatchWorkerProfileScope mcts_profile_batch_worker_scope
 #define MCTS_PROFILE_BATCH_RECORD(size) MCTSProfiler::record_batch_size(static_cast<uint64_t>(size))
+#define MCTS_PROFILE_BATCH_MERGE() MCTSProfiler::merge_batch_thread_stats()
 #define MCTS_PROFILE_PRINT_BATCHES() MCTSProfiler::BatchProfileAggregator::instance().print()
 #else
 #define MCTS_PROFILE_SCOPE(field) ((void)0)
+#define MCTS_PROFILE_INFER_SCOPE(field) ((void)0)
 #define MCTS_PROFILE_INCREMENT(field) ((void)0)
 #define MCTS_PROFILE_ADD(field, value) ((void)0)
 #define MCTS_PROFILE_CAS_RETRY(field) true
@@ -320,5 +362,6 @@ public:
 #define MCTS_PROFILE_WORKER_SCOPE() ((void)0)
 #define MCTS_PROFILE_BATCH_WORKER_SCOPE() ((void)0)
 #define MCTS_PROFILE_BATCH_RECORD(size) ((void)0)
+#define MCTS_PROFILE_BATCH_MERGE() ((void)0)
 #define MCTS_PROFILE_PRINT_BATCHES() ((void)0)
 #endif

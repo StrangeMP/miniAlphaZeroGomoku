@@ -1,0 +1,18 @@
+# MiniAlphaZeroGomoku runtime configuration
+# Edit this file to tune inference/MCTS settings without rebuilding.
+
+inference:
+  engine_path: "engine/engine_fp16_reduced_16-32_conv.trt"
+  max_batch_size: 8
+  batch_timeout_us: 500
+
+mcts:
+  c_puct: 1.0
+  thread_count: 4
+  mcts_simulations: 800
+  thinking_time_ms: 1000
+  max_consecutive_collisions: 8
+
+ui:
+  ai_name: "AI"
+  player_name: "Player"
