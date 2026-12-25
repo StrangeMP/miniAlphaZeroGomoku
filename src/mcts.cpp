@@ -37,7 +37,7 @@ struct NodeStats {
   static_assert(std::atomic<BackupFactors>::is_always_lock_free);
   static_assert(std::atomic<Metrics>::is_always_lock_free);
 
-  NodeStats() noexcept { backup_factors.store({0, EXPANSION::UNEXPANDED}, std::memory_order_relaxed); }
+  NodeStats() noexcept { backup_factors.store(BackupFactors{0U, EXPANSION::UNEXPANDED}, std::memory_order_relaxed); }
 };
 
 struct ChildSlots;
@@ -227,7 +227,7 @@ void Node::initialize(const Utils::Board &board) {
   if (prior_action_idx != -1 && check_win(board)) {
     is_end_node_ = true;
     end_node_value = -1.0f;
-    stats.backup_factors.store({0, EXPANSION::END_NODE}, std::memory_order::relaxed);
+    stats.backup_factors.store(NodeStats::BackupFactors{0U, EXPANSION::END_NODE}, std::memory_order::relaxed);
     return;
   }
 
@@ -252,13 +252,13 @@ void Node::initialize(const Utils::Board &board) {
   if (legal_count == 0) {
     is_end_node_ = true;
     end_node_value = (empty_count == 0) ? 0.0f : -1.0f;
-    stats.backup_factors.store({0, EXPANSION::END_NODE}, std::memory_order::relaxed);
+    stats.backup_factors.store(NodeStats::BackupFactors{0U, EXPANSION::END_NODE}, std::memory_order::relaxed);
   } else {
     // CRITICAL: Don't evaluate immediately to fix virtual loss timing.
     // Network evaluation happens AFTER virtual loss is applied.
     is_end_node_ = false;
     end_node_value = 0.0f;
-    stats.backup_factors.store({0, EXPANSION::UNEXPANDED}, std::memory_order::relaxed);
+    stats.backup_factors.store(NodeStats::BackupFactors{0U, EXPANSION::UNEXPANDED}, std::memory_order::relaxed);
   }
 }
 
@@ -274,7 +274,7 @@ void Node::submit_eval_request(const Utils::Board &board) {
 
 void Node::evaluate_sync(const Utils::Board &board) {
   Network::InferEngine::getInstance().evalSync(board, this->current_color, network_result.first, network_result.second);
-  stats.backup_factors.store({0, EXPANSION::EXPANDED}, std::memory_order::release);
+  stats.backup_factors.store(NodeStats::BackupFactors{0U, EXPANSION::EXPANDED}, std::memory_order::release);
 }
 
 float Node::score(float c_sqrt_parent_visits) const {

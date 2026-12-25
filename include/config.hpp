@@ -20,7 +20,6 @@ struct Settings {
   std::string player_name = "Player";
   float c_puct = 1.0f;
   int thread_count = 4;
-  int thinking_time_ms = 1000;
   int mcts_simulations = 800;
 };
 

@@ -77,7 +77,6 @@ Settings parse_file(const std::filesystem::path &path) {
     s.c_puct = read_float(mcts, "c_puct", s.c_puct);
     s.thread_count = read_int(mcts, "thread_count", s.thread_count);
     s.mcts_simulations = read_int(mcts, "mcts_simulations", s.mcts_simulations);
-    s.thinking_time_ms = read_int(mcts, "thinking_time_ms", s.thinking_time_ms);
     s.max_consecutive_collisions = read_int(mcts, "max_consecutive_collisions", s.max_consecutive_collisions);
   }
 
